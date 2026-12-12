@@ -1,0 +1,189 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const text = (id, value) => { $(id).textContent = value; };
+const el = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
+const number = n => n.toLocaleString();
+const numeric = ['page_size', 'page_delay', 'request_timeout', 'local_utc_offset', 'export_utc_offset'];
+let token = '', previewToken = '', revision = 0, fieldRequest = 0, catalog = [], jobSnapshot = '', pollTimer;
+
+async function api(path, body, upload = false) {
+  const options = {cache: 'no-store', credentials: 'omit'};
+  if (body !== undefined) Object.assign(options, {method: 'POST', headers: {
+    'Content-Type': upload ? 'application/octet-stream' : 'application/json', 'X-Export-Token': token
+  }, body: upload ? body : JSON.stringify(body)});
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || `Request failed (${response.status}).`);
+  return data;
+}
+function invalidate() {
+  revision++;
+  previewToken = '';
+  $('review').hidden = true;
+  text('queryStatus', '');
+}
+function addFilter(field = '') {
+  invalidate();
+  const row = el('div', ''); row.className = 'filterRow';
+  const mode = el('select', ''); mode.append(new Option('Include', 'include'), new Option('Exclude', 'exclude'));
+  const key = el('input', ''), value = el('input', '');
+  key.setAttribute('list', 'fieldChoices'); key.value = field; key.placeholder = 'agent.name'; value.placeholder = 'web-*';
+  for (const [caption, control] of [['Rule', mode], ['Field', key], ['Value or pattern', value]]) {
+    const label = el('label', caption); label.append(control); row.append(label);
+  }
+  key.required = value.required = true;
+  const remove = el('button', 'Remove'); remove.type = 'button';
+  remove.onclick = () => { row.remove(); invalidate(); $('addFilter').focus(); };
+  row.append(remove); $('filters').append(row); (field ? value : key).focus();
+}
+function showFields() {
+  const phrase = $('findField').value.trim().toLowerCase();
+  const matches = catalog.filter(x => x.name.toLowerCase().includes(phrase));
+  const rows = [];
+  for (const {name, type} of matches.slice(0, 100)) {
+    const li = el('li', '');
+    li.append(el('span', `${name} · ${type}`));
+    const use = el('button', 'Filter'); use.type = 'button'; use.setAttribute('aria-label', `Filter on ${name}`);
+    use.onclick = () => addFilter(name);
+    const pick = el('button', 'Export field'); pick.type = 'button'; pick.setAttribute('aria-label', `Add ${name} to output`);
+    pick.onclick = () => {
+      const paths = new Set($('paths').value.split(',').map(s => s.trim()).filter(Boolean));
+      paths.add(name.replace(/\.keyword$/, '')); $('paths').value = [...paths].join(',');
+      $('shape').value = 'selected'; syncShape(); invalidate(); $('paths').focus();
+    };
+    li.append(use, pick); rows.push(li);
+  }
+  $('dictionaryList').replaceChildren(...rows);
+  text('fieldStatus', `${number(matches.length)} matching field${matches.length === 1 ? '' : 's'}${matches.length > rows.length ? '; showing the first 100. Type to narrow the list.' : '.'}`);
+}
+async function loadFields() {
+  const index = $('index').value.trim();
+  if (!index) { $('index').reportValidity(); return; }
+  const seq = ++fieldRequest;
+  $('dictionary').open = true; text('fieldStatus', 'Loading searchable fields…');
+  try {
+    const fields = await api('/api/fields?' + new URLSearchParams({index}));
+    if (seq !== fieldRequest) return;
+    catalog = fields; $('fieldChoices').replaceChildren(...fields.slice(0, 2000).map(x => new Option(x.name, x.name)));
+    showFields();
+  } catch (e) { if (seq === fieldRequest) text('fieldStatus', e.message); }
+}
+function syncShape() {
+  const hidden = $('shape').value !== 'selected'; $('pathsLabel').hidden = hidden; $('paths').required = !hidden;
+}
+function syncZone() {
+  const val = $('local_utc_offset').value;
+  text('zone', `Times without an offset use UTC${Number(val) >= 0 ? '+' : ''}${val}. Use both bounds or neither; explicit offsets and Z are respected.`);
+}
+function query() {
+  const advanced = {TimeSeries: $('TimeSeries').checked, resume: $('resume').checked};
+  for (const id of numeric) if ($(id).value !== '') advanced[id] = $(id).valueAsNumber;
+  for (const id of ['timestamp', 'pit_keepalive']) if ($(id).value.trim()) advanced[id] = $(id).value.trim();
+  const include = [], exclude = [];
+  for (const row of $('filters').children) {
+    const [field, value] = row.querySelectorAll('input');
+    (row.querySelector('select').value === 'include' ? include : exclude).push(`${field.value.trim()}=${value.value.trim()}`);
+  }
+  return {index: $('index').value.trim(), include, exclude, logic: $('logic').value, start: $('start').value, end: $('end').value,
+    fields: {all: 'all', selected: $('paths').value, hit: null}[$('shape').value], format: $('format').value,
+    name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
+    exact_source: $('exactSource').checked, advanced};
+}
+$('browse').onclick = loadFields;
+$('index').oninput = () => {
+  fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
+  text('fieldStatus', 'Choose Show fields to load this index.');
+};
+$('findField').oninput = showFields;
+$('addFilter').onclick = () => addFilter();
+$('shape').onchange = syncShape;
+$('local_utc_offset').oninput = syncZone;
+$('TimeSeries').onchange = () => { $('resume').disabled = !$('TimeSeries').checked; };
+$('export').addEventListener('input', e => { if (e.target.id !== 'findField') invalidate(); });
+$('export').addEventListener('change', e => { if (e.target.id !== 'findField') invalidate(); });
+$('export').onsubmit = async e => {
+  e.preventDefault(); invalidate(); const seq = revision; $('preview').disabled = true;
+  text('queryStatus', 'Counting matches. No files have been written.');
+  try {
+    const p = await api('/api/preview', query());
+    if (seq !== revision) return;
+    previewToken = p.token; text('count', `${number(p.total)} matching document${p.total === 1 ? '' : 's'}`);
+    $('breakdown').replaceChildren(...Object.entries(p.counts).map(([index, n]) => el('li', `${index}: ${number(n)}`)));
+    text('dsl', JSON.stringify(p.query, null, 2)); text('queryStatus', p.warning || 'Count complete. Nothing has been written.');
+    $('review').hidden = false; $('run').disabled = false; $('run').focus();
+  } catch (err) { if (seq === revision) text('queryStatus', err.message); }
+  finally { $('preview').disabled = false; }
+};
+$('run').onclick = async () => {
+  if (!previewToken) return;
+  const approved = previewToken; $('run').disabled = true;
+  try {
+    await api('/api/start', {token: approved}); invalidate(); text('queryStatus', 'Export started. Follow progress in Results.');
+    $('jobs').scrollIntoView(); refreshJobs();
+  } catch (err) { invalidate(); text('queryStatus', `${err.message} Count again to confirm.`); }
+};
+function jobCard(job) {
+  const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
+  card.append(el('h3', `${job.label} · ${job.state}`));
+  if (job.progress) {
+    // The ASCII bar duplicates the state field and clips on narrow screens.
+    const line = el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: '));
+    line.className = 'progress'; card.append(line);
+  }
+  for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
+  for (const f of job.files) {
+    const a = el('a', `${f.label}: ${f.name}`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a);
+  }
+  return card;
+}
+let historyRequest = 0;
+async function refreshJobs() {
+  const seq = ++historyRequest; clearTimeout(pollTimer);
+  try {
+    const jobs = await api('/api/jobs'); if (seq !== historyRequest) return;
+    const snapshot = JSON.stringify(jobs);
+    if (snapshot !== jobSnapshot) {
+      $('jobList').replaceChildren(...jobs.map(jobCard)); jobSnapshot = snapshot;
+      const before = $('source').value, choices = [new Option('Upload a file', '')];
+      for (const j of jobs) for (const f of j.files) if (/\.(csv|ndjson|jsonl|json)$/i.test(f.name)) choices.push(new Option(`${j.label} / ${f.label}: ${f.name}`, f.id));
+      $('source').replaceChildren(...choices); if (choices.some(o => o.value === before)) $('source').value = before; syncSource();
+    }
+    const busy = jobs.some(j => j.state === 'running');
+    text('jobStatus', busy ? 'Export in progress…' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
+    if (busy) pollTimer = setTimeout(refreshJobs, 650);
+  } catch (err) {
+    if (seq !== historyRequest) return; text('jobStatus', 'Cannot read job status. Reconnecting…'); pollTimer = setTimeout(refreshJobs, 3500);
+  }
+}
+function syncSource() { const upload = !$('source').value; $('uploadLabel').hidden = !upload; $('upload').required = upload; }
+$('source').onchange = syncSource;
+$('postFilter').onsubmit = async e => {
+  e.preventDefault(); const button = e.submitter || $('postFilter').querySelector('button'); button.disabled = true;
+  try {
+    const opts = {field: $('offlineField').value.trim(), values: $('offlineValues').value, name: $('filterName').value.trim()};
+    text('filterStatus', 'Filtering file…');
+    if ($('source').value) await api('/api/filter', {...opts, source: $('source').value});
+    else {
+      const file = $('upload').files[0]; if (!file || file.size > 512 * 1024 * 1024) throw Error('Choose a file of 512 MiB or less.');
+      await api('/api/filter?' + new URLSearchParams({...opts, file: file.name}), file, true);
+    }
+    text('filterStatus', 'Filtered file ready in Results.'); await refreshJobs(); $('jobs').scrollIntoView();
+  } catch (err) { text('filterStatus', err.message); } finally { button.disabled = false; }
+};
+async function init() {
+  $('preview').disabled = $('postFilter').querySelector('button').disabled = true;
+  try {
+    const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
+    for (const k of [...numeric, 'timestamp', 'pit_keepalive']) $(k).value = d[k];
+    $('index').value = d.index_name || ''; $('name').value = d.output_name || ''; $('format').value = d.output_format;
+    for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
+    syncZone(); syncShape(); syncSource(); $('preview').disabled = $('postFilter').querySelector('button').disabled = false;
+    refreshJobs();
+  } catch { text('queryStatus', 'Cannot load local settings. Restart the exporter and reload this page.'); return; }
+  text('discovery', 'Looking up indices…');
+  try {
+    const names = await api('/api/indices'); $('choices').replaceChildren(...names.map(n => new Option(n, n)));
+    text('discovery', names.length ? 'Pick a suggestion or type an index or wildcard.' : 'No indices listed. You can type an index or wildcard.');
+  } catch { text('discovery', 'Index discovery unavailable. Type an index if you have read access, or filter an existing file below.'); }
+}
+init();
