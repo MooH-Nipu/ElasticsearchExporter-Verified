@@ -137,3 +137,14 @@ class WebTests(unittest.TestCase):
             bare.connect({'url': 'https://host:9200'})
         self.assertIsNone(bare.session)
         client.close.assert_called_once()
+
+    def test_connect_says_which_machine_must_reach_the_cluster(self):
+        bare = Jobs(dict(self.jobs.settings, es=None))
+        for error, expected in ((OSError(113, 'No route to host'), 'unreachable from this machine (No route to host)'),
+                                (ConnectionRefusedError(111, 'Connection refused'), 'Connection refused')):
+            with self.subTest(error=error), patch('ElasticExporterSettings.make_client', side_effect=error), \
+                    self.assertRaises(InputError) as caught:
+                bare.connect({'url': 'https://172.20.250.43:9200'})
+            self.assertIn('172.20.250.43', str(caught.exception))
+            self.assertIn(expected, str(caught.exception))
+        self.assertIsNone(bare.session)
