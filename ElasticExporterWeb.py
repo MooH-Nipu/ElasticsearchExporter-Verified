@@ -1,8 +1,11 @@
 """Single-user ElasticExporter browser interface. Run: python ElasticExporterWeb.py"""
 import argparse
+import ipaddress
 import json
 import secrets
 import shutil
+import socket
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlsplit
@@ -17,12 +20,23 @@ ASSETS = Path(__file__).with_name('web')
 STATIC = {'/':('index.html','text/html; charset=utf-8'), '/app.js':('app.js','text/javascript; charset=utf-8'), '/app.css':('app.css','text/css; charset=utf-8')}
 
 
+def lan_address():
+  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    try:
+      probe.connect(('10.255.255.255', 1))  # routing lookup only; no packet leaves
+      return probe.getsockname()[0]
+    except OSError:
+      return '127.0.0.1'
+
+
 class LocalServer(ThreadingHTTPServer):
-  def __init__(self, port, settings):
+  def __init__(self, host, port, settings):
     self.jobs = Jobs(settings)
     self.nonce = secrets.token_urlsafe(32)
-    # ponytail: one trusted local operator. A shared service needs auth and isolated job ownership.
-    super().__init__(('127.0.0.1',port), Handler)
+    self.shared = host not in ('127.0.0.1', 'localhost', '::1')
+    # ponytail: one trusted operator. Reachable from the LAN only with the key in the printed link;
+    # genuinely shared multi-user use needs accounts and per-user job ownership.
+    super().__init__((host, port), Handler)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -35,13 +49,17 @@ class Handler(BaseHTTPRequestHandler):
   def log_message(self, format, *args):
     pass  # Paths and query strings can contain investigation details.
 
-  def headers_for(self, status, length, mime, attachment=None):
+  def headers_for(self, status, length, mime, attachment=None, cookie=None, location=None):
     self.send_response(status)
     for k,v in {'Content-Type':mime,'Content-Length':str(length),'Cache-Control':'no-store',
                 'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
                 'Cross-Origin-Resource-Policy':'same-origin','X-Frame-Options':'DENY',
                 'Content-Security-Policy':"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"}.items():
       self.send_header(k,v)
+    if cookie:
+      self.send_header('Set-Cookie',cookie)
+    if location:
+      self.send_header('Location',location)
     if attachment:
       self.send_header('Content-Disposition', "attachment; filename*=UTF-8''"+quote(attachment,safe=''))
     self.end_headers()
@@ -51,10 +69,37 @@ class Handler(BaseHTTPRequestHandler):
     self.headers_for(status,len(body),mime)
     self.wfile.write(body)
 
+  def host_ok(self, value, port):
+    """Host header must name this machine by loopback, or by any private IP once LAN mode is on.
+    A hostname is refused in LAN mode so a rebinding domain cannot reach the API."""
+    name, _, given = value.rpartition(':')
+    if given != str(port):
+      return False
+    if name == 'localhost':
+      return True
+    try:
+      address = ipaddress.ip_address(name)
+    except ValueError:
+      return False
+    return address.is_loopback or (self.server.shared and address.is_private)
+
+  def keyed(self):
+    """LAN mode: the printed link carries the key once, the browser then holds it as a cookie."""
+    if not self.server.shared:
+      return True
+    try:
+      jar = SimpleCookie(self.headers.get('Cookie',''))
+    except CookieError:
+      return False
+    given = jar['export_key'].value if 'export_key' in jar else ''
+    return secrets.compare_digest(given, self.server.nonce)
+
   def allowed(self, write=False):
     port = self.server.server_port
     hosts = self.headers.get_all('Host', [])
-    if hosts not in ([f'localhost:{port}'], [f'127.0.0.1:{port}']):
+    if len(hosts) != 1 or not self.host_ok(hosts[0], port):
+      return False
+    if not self.keyed():
       return False
     if self.headers.get('Sec-Fetch-Site') == 'cross-site':
       return False
@@ -64,10 +109,19 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get_all('X-Export-Token',[]) == [self.server.nonce])
 
   def do_GET(self):
+    url = urlsplit(self.path)
+    if url.path == '/' and not self.keyed():
+      # First visit: the printed link trades its key for a cookie, then drops the key from the URL.
+      given = dict(parse_qsl(url.query,max_num_fields=1)).get('key','')
+      if not secrets.compare_digest(given, self.server.nonce):
+        return self.reply(403,{'error':'Open the link printed by the exporter.'})
+      self.headers_for(303,0,'text/plain; charset=utf-8',
+                       cookie=f'export_key={self.server.nonce}; Path=/; HttpOnly; SameSite=Strict',
+                       location='/')
+      return
     if not self.allowed():
       return self.reply(403,{'error':'Local requests only.'})
     try:
-      url = urlsplit(self.path)
       jobs = self.server.jobs
       if self.path in STATIC:
         name,mime = STATIC[self.path]
@@ -151,9 +205,12 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--port',type=int,default=8765)
+  parser.add_argument('--host',default='127.0.0.1',help='127.0.0.1 (default) or 0.0.0.0 for LAN access')
   args = parser.parse_args()
-  with LocalServer(args.port,LoadSettings(connect=False)) as server:
-    print(f'Open http://127.0.0.1:{server.server_port}/ · Ctrl+C to stop',flush=True)
+  with LocalServer(args.host,args.port,LoadSettings(connect=False)) as server:
+    host = lan_address() if server.shared else '127.0.0.1'
+    link = f'http://{host}:{server.server_port}/'
+    print(f'Open {link + "?key=" + server.nonce if server.shared else link} · Ctrl+C to stop',flush=True)
     try:
       server.serve_forever()
     except KeyboardInterrupt:
