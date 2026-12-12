@@ -116,7 +116,9 @@ python ElasticExporterWeb.py
 
 Open <http://127.0.0.1:8765/>. The browser workspace covers everything the CLI does: index and wildcard selection with grouped suggestions, field discovery, time range, include/exclude filters with AND/OR logic, field projection, NDJSON or CSV output, advanced paging and timezone settings, a match count before anything is written, live progress, resume, checksums, downloads, and filtering an existing file. `--port` changes the port.
 
-The server binds `127.0.0.1` only, rejects foreign `Host`/`Origin` headers, and serves `/app.js` and `/app.css` from disk, so protect the folder like any local credential store. It reads the same `.env` as the CLI and never sends credentials or file paths to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
+To reach it from another PC on the LAN, start it with `--host 0.0.0.0` and open the `?key=...` link it prints; that one visit sets an HttpOnly cookie and drops the key from the URL. Without the key, requests get 403, and accepted `Host` headers are limited to loopback and private IPs.
+
+The server binds `127.0.0.1` unless `--host` says otherwise, rejects foreign `Host`/`Origin` headers, and serves `/app.js` and `/app.css` from disk, so protect the folder like any local credential store. It reads the same `.env` as the CLI and never sends credentials or file paths to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
 
 ## Run exporter
 
