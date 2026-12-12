@@ -1,0 +1,99 @@
+"""Local export regressions. Run with python -m unittest test_web."""
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from ElasticExporterSettings import LoadSettings
+from WebExports import InputError, Jobs, filename, index_name, inside, output_lock
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        with patch.dict(os.environ, {}, clear=True):
+            settings = LoadSettings(os.devnull, connect=False)
+        self.es = Mock()
+        self.es.count.return_value = {'count': 1}
+        self.es.open_point_in_time.return_value = {'id': 'old'}
+        self.es.search.return_value = {'pit_id': 'new', 'timed_out': False, '_shards': {'failed': 0},
+            'hits': {'total': 1, 'hits': [{'_id': 'r', '_index': 'logs-1', '_source': {'message': 'a,b'},
+                                            'sort': ['2025-01-01T00:00:00Z', 1]}]}}
+        self.jobs = Jobs(dict(settings, backup_folder=temp.name, es=self.es))
+
+    def run_job(self, **options):
+        preview = self.jobs.preview(dict(index='logs-*', name='sample', **options))
+        with redirect_stdout(io.StringIO()):
+            ident = self.jobs.start(preview['token'])
+            self.assertTrue(self.jobs.active.acquire(timeout=5), 'job did not finish')
+            self.jobs.active.release()
+        with self.assertRaises(InputError):
+            self.jobs.start(preview['token'])
+        return next(job for job in self.jobs.history() if job['id'] == ident)
+
+    def test_preview_does_not_write_or_open_pit(self):
+        self.assertEqual(self.jobs.preview({'index': 'logs-*'})['total'], 1)
+        self.es.open_point_in_time.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+        with self.assertRaises(InputError):
+            self.jobs.preview({'index': 'logs-*', 'start': '2025-01-01'})
+
+    def test_csv_manifest_verifies_download_not_staging_file(self):
+        opts = {'fields': 'message', 'format': 'csv'}
+        job = self.run_job(**opts)
+        self.assertEqual(job['rows'][0]['state'], 'verified', job)
+        data, check, manifest = [self.jobs.artifact(f['id']) for f in job['files']]
+        self.assertEqual(data.read_bytes(), b'message\r\n"a,b"\r\n')
+        record = json.loads(manifest.read_bytes())[data.name]
+        self.assertEqual((record['events'], record['sha1']), (1, hashlib.sha1(data.read_bytes()).hexdigest()))
+        self.assertEqual(manifest.read_bytes(), check.read_bytes())
+        self.es.close_point_in_time.assert_called_once_with(body={'id': 'new'})
+        self.assertEqual(self.run_job(**opts)['rows'][0]['state'], 'skipped')
+        data.write_bytes(b'tampered')  # disposable test output
+        failed = self.run_job(**opts)
+        self.assertEqual((failed['state'], failed['files']), ('failed', []))
+
+    def test_partial_search_does_not_publish_files(self):
+        self.es.search.return_value['timed_out'] = True
+        job = self.run_job()
+        self.assertEqual((job['state'], job['files']), ('failed', []))
+        self.es.close_point_in_time.assert_called_once_with(body={'id': 'new'})
+        self.assertFalse(list(self.root.rglob('*.checksums')))
+
+    def test_exact_source_requires_one_exact_filter(self):
+        for include in ([], ['agent.name=alpha', 'event.kind=event'], ['agent.name=al*']):
+            with self.subTest(include=include), self.assertRaises(InputError):
+                self.jobs.preview({'index': 'logs-*', 'include': include, 'exact_source': True})
+        preview = self.jobs.preview({'index': 'logs-*', 'include': ['agent.name=alpha'], 'exact_source': True})
+        self.assertEqual(preview['counts'], {'logs-*': 1})
+
+    def test_split_counts_every_concrete_index(self):
+        self.es.indices.get.return_value = {'logs-1': {}, 'logs-2': {}}
+        preview = self.jobs.preview({'index': 'logs-*', 'split': True})
+        self.assertEqual(preview['counts'], {'logs-1': 1, 'logs-2': 1})
+
+    def test_file_names_and_single_writer(self):
+        self.assertEqual(index_name('logs-*@test'), 'logs-*@test')
+        for name in ('..', 'dir/file', 'CON.csv', 'log.'):
+            with self.subTest(name=name), self.assertRaises(InputError):
+                filename(name)
+        with self.assertRaises(InputError):
+            inside(self.root, '..', 'other')
+        with output_lock(self.root), self.assertRaises(InputError):
+            with output_lock(self.root):
+                self.fail('two writers acquired the same folder')
+
+    def test_filter_file_does_not_need_elasticsearch(self):
+        raw = b'{"agent":{"name":"east"}}\n{"agent":{"name":"west"}}\n'
+        info = {'file': 'logs.ndjson', 'field': 'agent.name', 'values': 'e*'}
+        ident = self.jobs.filter(io.BytesIO(raw), len(raw), info)
+        job = next(j for j in self.jobs.history() if j['id'] == ident)
+        self.assertEqual(self.jobs.artifact(job['files'][0]['id']).read_bytes().splitlines(), raw.splitlines()[:1])
+        self.assertEqual(self.es.mock_calls, [])

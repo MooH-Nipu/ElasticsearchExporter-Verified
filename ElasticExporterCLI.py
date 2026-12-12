@@ -207,7 +207,7 @@ def parse_export_fields(value):
   return result
 
 
-def apply_cli_query_options(settings, options):
+def apply_cli_query_options(settings, options, *, interactive=True):
   query = settings['query_filter']
   filter_logic = (options.get('--filter-logic') or 'and').lower()
   if filter_logic not in ('and', 'or'):
@@ -224,7 +224,7 @@ def apply_cli_query_options(settings, options):
       settings['timestamp'],
       settings['local_utc_offset'],
     )
-  elif os.getenv('PROMPT_TIME_RANGE', 'true').lower() == 'true':
+  elif interactive and os.getenv('PROMPT_TIME_RANGE', 'true').lower() == 'true':
     query = prompt_time_range(
       query,
       settings['timestamp'],
@@ -239,13 +239,16 @@ def apply_cli_query_options(settings, options):
     try:
       fields = searchable_field_capabilities(settings['es'], settings['index_name'])
     except Exception as error:
-      print('Field discovery failed: %s' % error)
+      if interactive:
+        print('Field discovery failed: %s' % error)
+      else:
+        settings['field_warning'] = 'Field discovery unavailable; using manual field matching.'
       fields = []
     if filters:
       query = add_field_filters(query, filters, logic=filter_logic, fields=fields)
     if exclude_filters:
       query = add_exclude_filters(query, exclude_filters, fields=fields)
-  elif field_filter_enabled():
+  elif interactive and field_filter_enabled():
     query = prompt_field_filter(settings['es'], settings['index_name'], query, settings)
   settings['query_filter'] = query
   return query

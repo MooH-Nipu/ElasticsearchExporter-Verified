@@ -31,8 +31,7 @@ def _certificate_fingerprint(url):
   return hashlib.sha256(der).hexdigest()
 
 
-def LoadSettings(env_file='.env'):
-  _load_env(env_file)
+def create_client():
   url = os.getenv('ELASTICSEARCH_URL')
   if not url:
     raise ValueError('ELASTICSEARCH_URL is required in .env')
@@ -48,11 +47,16 @@ def LoadSettings(env_file='.env'):
   if urlparse(url).scheme == 'https':
     fingerprint = os.getenv('ELASTICSEARCH_CERT_FINGERPRINT')
     if not fingerprint:
-      print('Trusting certificate fingerprint retrieved from %s (TOFU)' % url)
+      print('Trusting certificate fingerprint retrieved from %s (TOFU)' % urlparse(url).hostname)
       fingerprint = _certificate_fingerprint(url)
     options['ssl_assert_fingerprint'] = fingerprint
 
-  settings = {'es': Elasticsearch([url], **options)}
+  return Elasticsearch([url], **options)
+
+
+def LoadSettings(env_file='.env', connect=True):
+  _load_env(env_file)
+  settings: dict[str, Any] = {'es': create_client() if connect else None}
   settings['index_name'] = os.getenv('ELASTICSEARCH_INDEX')
   settings['backup_folder'] = os.getenv('BACKUP_FOLDER', 'exported')
   settings['output_name'] = os.getenv('OUTPUT_NAME')

@@ -48,9 +48,7 @@ def MakeFolders(settings):
 
 def CountLines(filename):
   with open(filename, encoding='utf-8') as f:
-    for i, l in enumerate(f):
-      pass
-  return i + 1
+    return sum(1 for _ in f)
 
 
 def LoadCheckpoint(path):
@@ -67,10 +65,11 @@ def LoadCheckpoint(path):
   return state
 
 
-def SaveCheckpoint(path, lines, ts, ids):
+def SaveCheckpoint(path, lines, ts, ids, by_index=None):
   tmp = path + '.tmp'
   with open(tmp, 'w', encoding='utf-8') as f:
-    json.dump({'lines': lines, 'ts': ts, 'ids': list(ids)}, f)
+    json.dump({'lines': lines, 'ts': ts, 'ids': sorted(ids),
+               'by_index': {k: sorted(v) for k, v in (by_index or {}).items()}}, f)
     f.flush()
     os.fsync(f.fileno())
   os.replace(tmp, path)
@@ -213,6 +212,8 @@ def SearchGroup(es, index_name, settings, field_filter, TotalExported = 0, Exclu
   resume = None
   if settings.get('resume', True) and settings['TimeSeries'] != False:
     resume = LoadCheckpoint(checkpoint_file)
+  if resume and not os.path.isfile(export_file):
+    resume = None
   if resume:
     kept = TruncateLines(export_file, resume['lines'])
     if kept < resume['lines']:
@@ -227,37 +228,50 @@ def SearchGroup(es, index_name, settings, field_filter, TotalExported = 0, Exclu
       if os.path.exists(stale):
         os.remove(stale)   # no checkpoint, previous bytes are unusable
 
-  if True: #always use PIT
-    PITKeepAlive = settings.get('pit_keepalive', '5m')
-    results = dict( es.open_point_in_time(index=index_name, keep_alive=PITKeepAlive))
-    search_q['pit'] = { 'id' : results['id'] }
+  PITKeepAlive = settings.get('pit_keepalive', '5m')
+  pit = {'id': es.open_point_in_time(index=index_name, keep_alive=PITKeepAlive)['id'], 'keep_alive': PITKeepAlive}
+  search_q['pit'] = pit
+  try:
     if settings['TimeSeries'] != False:
       sort_clause = [ { settings['timestamp'] : { "order": "asc", "format": "strict_date_optional_time_nanos" } }, { "_shard_doc" : "asc" } ]
     else:
       sort_clause = [ { "_shard_doc" : "desc" } ]
     source_kwargs = source_search_kwargs(settings)
+    multi = any(c in index_name for c in '*?,') or index_name == '_all'
+    anchor = resume.get('ts') if resume else None
+    ids = set(resume.get('ids', [])) if resume else set()
+    by_index = {k:set(v) for k,v in resume.get('by_index', {}).items()} if resume else {}
     if resume:
       # re-enter at the last completed timestamp, then drop the anchor docs already on disk.
       # a fresh PIT means the old search_after cursor is worthless, so this is the only safe join.
       search_q['query'] = json.loads(json.dumps(search_q['query']))
       filters = search_q['query']['bool'].setdefault('filter', [])
       filters.append({ "range" : { settings['timestamp'] : { "gte" : resume['ts'] } } })
-      if resume.get('ids'):
+      if multi and by_index:
+        for idx, written in by_index.items():
+          filters.append({'bool': {'must_not': [{'bool': {'filter': [
+            {'term': {'_index': idx}}, {'ids': {'values': sorted(written)}}]}}]}})
+      elif resume.get('ids'):
         filters.append({ "bool" : { "must_not" : [ { "ids" : { "values" : resume['ids'] } } ] } })
-    results = es.search( query=search_q['query'], pit=search_q['pit'], size=settings['page_size'], sort=sort_clause, request_timeout=settings['request_timeout'], rest_total_hits_as_int=True, **source_kwargs)
+    results = es.search(query=search_q['query'], pit=dict(search_q['pit']), size=settings['page_size'], sort=sort_clause, request_timeout=settings['request_timeout'], rest_total_hits_as_int=True, track_total_hits=True, **source_kwargs)
     expected = results['hits']['total']
+    if isinstance(expected, dict):
+      if expected.get('relation') == 'gte':
+        raise ValueError('Expected an exact PIT count')
+      expected = expected['value']
 
     already = resume['lines'] if resume else 0
     total = already + expected
     print ("Total items to export : %s" % ( f'{total:,}' ) )
-    if expected == 0 and not resume:
-      print ("No events returned from search")
-      es.close_point_in_time(body= search_q['pit'] )
-      return { "failed" : True, "message" : "search returned 0 results" }
-    if expected == 0 and resume:
-      print ("Nothing left to export for %s" % field_filter)
-      es.close_point_in_time(body= search_q['pit'] )
-      return { "failed" : False, "message" : "completed" }
+    pit['id'] = results.get('pit_id', pit['id'])
+    if results.get('timed_out') or results.get('_shards', {}).get('failed'):
+      return {'failed': True, 'message': 'Search timed out or a shard failed'}
+    if expected == 0:
+      if not resume:
+        open(export_file, 'a', encoding='utf-8').close()
+      elif os.path.exists(checkpoint_file):
+        os.remove(checkpoint_file)
+      return {'failed': False, 'message': 'completed'}
 
     CurrentExported = 0
     on_disk = already          # lines actually written; may trail CurrentExported
@@ -271,7 +285,10 @@ def SearchGroup(es, index_name, settings, field_filter, TotalExported = 0, Exclu
         results = first_page
         first_page = None
       else:
-        results = es.search(query=search_q['query'], pit=search_q['pit'], size=settings['page_size'], sort=sort_clause, request_timeout=settings['request_timeout'], search_after=search_after, **source_kwargs)
+        results = es.search(query=search_q['query'], pit=dict(pit), size=settings['page_size'], sort=sort_clause, request_timeout=settings['request_timeout'], search_after=search_after, **source_kwargs)
+        pit['id'] = results.get('pit_id', pit['id'])
+        if results.get('timed_out') or results.get('_shards', {}).get('failed'):
+          return {'failed': True, 'message': 'Search timed out or a shard failed'}
 
       hits = results['hits']['hits']
       if not hits:
@@ -279,34 +296,49 @@ def SearchGroup(es, index_name, settings, field_filter, TotalExported = 0, Exclu
       CurrentExported += len (hits)
       elapsed = monotonic() - started
       samples.append((elapsed, CurrentExported))
-      write_progress(progress_line(already + CurrentExported, total, elapsed, samples=samples))
+      if not settings.get('on_progress'):
+        write_progress(progress_line(already + CurrentExported, total, elapsed, samples=samples))
 
       msg_WriteResults = WriteResults(settings, field_filter, expected, results, IgnoreCount = True, ExcludeField = ExcludeField )
       if msg_WriteResults['failed']:
-        es.close_point_in_time(body= search_q['pit'] )
-        return { "failed" : True, "message" : "Failed  writing file - (over 10k) export" }        
+        return msg_WriteResults
 
       if msg_WriteResults.get('sort'):
         search_after = msg_WriteResults['sort']
 
       #checkpoint only after the page is on disk
       on_disk += msg_WriteResults.get('written', 0)
-      if settings.get('resume', True) and msg_WriteResults.get('ts'):
-        SaveCheckpoint(checkpoint_file, on_disk, msg_WriteResults['ts'], msg_WriteResults.get('ids', []))
+      if settings['TimeSeries'] and settings.get('resume', True) and msg_WriteResults.get('ts'):
+        current = msg_WriteResults['ts']
+        if current != anchor:
+          anchor, ids, by_index = current, set(), {}
+        ids.update(msg_WriteResults['ids'])
+        if multi:
+          for hit in hits:
+            if hit['sort'][0] == anchor:
+              by_index.setdefault(hit['_index'], set()).add(hit['_id'])
+        SaveCheckpoint(checkpoint_file, on_disk, anchor, ids, by_index)
 
+      if settings.get('on_progress'):
+        settings['on_progress'](on_disk, total, progress_line(on_disk, total, elapsed, samples=samples))
       #break if got all results
       if CurrentExported >= expected:
         break
       if settings['page_delay']:
         sleep(settings['page_delay'])
 
-    write_progress(progress_line(on_disk, total, monotonic() - started, samples=samples), final=True)
-    results = es.close_point_in_time(body= search_q['pit'] )
-    if not results['succeeded']:
-      print ("issue closing point in time search : %s" % results)
+    if CurrentExported != expected:
+      return {'failed': True, 'message': 'Search ended before every match was read'}
+    if not settings.get('on_progress'):
+      write_progress(progress_line(on_disk, total, monotonic() - started, samples=samples), final=True)
     if os.path.exists(checkpoint_file):
       os.remove(checkpoint_file)
     return msg_WriteResults
+  finally:
+    try:
+      es.close_point_in_time(body={'id': pit['id']})
+    except Exception:
+      print('Could not close PIT; it will expire after its keep-alive.')
 
 
 def filter_hits(hits, field, expected):
@@ -345,7 +377,8 @@ def convert_timestamps(item, timestamp='@timestamp', utc_offset=7):
 def source_search_kwargs(settings):
   fields = settings.get('export_fields')
   if isinstance(fields, list):
-    return {'source_includes': fields}
+    guard = settings.get('output_filter_field')
+    return {'source_includes': list(dict.fromkeys([*fields, guard.removesuffix('.keyword')])) if guard else fields}
   return {}
 
 
@@ -508,7 +541,7 @@ def ExportIndex(es, settings, TimeSeries, ExcludeField = False, AllItems = True,
         if os.path.exists( file_ndjson ) and not os.path.exists( file_ndjson + '.checkpoint' ):
           os.remove( file_ndjson )
         ProcessGroup(es, settings['index_name'], settings, group )
-        if settings['export-csv']:
+        if settings['export-csv'] and os.path.isfile(file_sha):
           convertCSV(
             file_ndjson,
             remove_source=True,
@@ -524,7 +557,7 @@ def ExportIndex(es, settings, TimeSeries, ExcludeField = False, AllItems = True,
       print ("Removing file %s and re-exporting results" % file_ndjson) 
       os.remove( file_ndjson )
     ProcessGroup(es, settings['index_name'], settings, group, ExcludeField = ExcludeField, AllItems = AllItems )
-    if settings['export-csv']:
+    if settings['export-csv'] and os.path.isfile(file_sha):
       convertCSV(
         file_ndjson,
         remove_source=True,

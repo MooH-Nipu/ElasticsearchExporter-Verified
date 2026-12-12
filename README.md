@@ -1,9 +1,10 @@
 # ElasticsearchExporter Verified
 
-Interactive Python CLI for exporting Elasticsearch indexes to NDJSON or CSV. It discovers indexes, applies optional time and field filters, counts matches before writing, requires confirmation, paginates with PIT + `search_after`, and verifies the exported row count.
+Export Elasticsearch documents to NDJSON or CSV from a local browser or from the existing CLI. Both use the same query builder, PIT pagination and output engine.
 
 ## Features
 
+- Local browser workspace: index and field discovery, query builder, count preview, progress, and downloads
 - Elasticsearch index discovery with grouped wildcard choices such as `hids-*`
 - Interactive WIB (`UTC+7`) time range converted to UTC for Elasticsearch
 - Command-line date, output-name, document-filter, and source-field selection
@@ -106,6 +107,16 @@ TOFU is convenient but cannot detect interception of the first connection. Prefe
 ```dotenv
 ELASTICSEARCH_CERT_FINGERPRINT=AA:BB:CC:DD
 ```
+
+## Run the web UI
+
+```bash
+python ElasticExporterWeb.py
+```
+
+Open <http://127.0.0.1:8765/>. The browser workspace covers everything the CLI does: index and wildcard selection with grouped suggestions, field discovery, time range, include/exclude filters with AND/OR logic, field projection, NDJSON or CSV output, advanced paging and timezone settings, a match count before anything is written, live progress, resume, checksums, downloads, and filtering an existing file. `--port` changes the port.
+
+The server binds `127.0.0.1` only, rejects foreign `Host`/`Origin` headers, and serves `/app.js` and `/app.css` from disk, so protect the folder like any local credential store. It reads the same `.env` as the CLI and never sends credentials or file paths to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
 
 ## Run exporter
 
@@ -366,12 +377,16 @@ Tests use mocks and temporary files. They do not require a live Elasticsearch cl
 ## Project files
 
 ```text
-ElasticExporterCLI.py       Interactive CLI and query construction
+ElasticExporterWeb.py      Local browser interface (stdlib HTTP server)
+WebExports.py              Web job state, validation, and output verification
+web/                       Browser page, stylesheet, and script
+ElasticExporterCLI.py      Interactive CLI and query construction
 ElasticExporterSettings.py  .env loading, TLS, and client settings
 ElasticExporter.py          PIT export, progress, output, checksum, and CSV logic
 FilterExport.py             Streaming post-export filter
 test_exporter.py            Exporter and configuration tests
 test_filter_export.py       Post-filter tests
+test_web.py                 Web job, checksum, and validation regressions
 .env.example                Configuration template
 ```
 
