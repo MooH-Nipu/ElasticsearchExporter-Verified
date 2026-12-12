@@ -34,8 +34,8 @@ class LocalServer(ThreadingHTTPServer):
     self.jobs = Jobs(settings)
     self.nonce = secrets.token_urlsafe(32)
     self.shared = host not in ('127.0.0.1', 'localhost', '::1')
-    # ponytail: one trusted operator. Reachable from the LAN only with the key in the printed link;
-    # genuinely shared multi-user use needs accounts and per-user job ownership.
+    # ponytail: LAN mode is for testing from another desk, not a deployment. One trusted operator,
+    # plain HTTP on the home network, key in the printed link. Real use stays on loopback.
     super().__init__((host, port), Handler)
 
 
@@ -94,6 +94,10 @@ class Handler(BaseHTTPRequestHandler):
     given = jar['export_key'].value if 'export_key' in jar else ''
     return secrets.compare_digest(given, self.server.nonce)
 
+  @property
+  def origin(self):
+    return 'http://' + self.headers.get('Host', '')
+
   def allowed(self, write=False):
     port = self.server.server_port
     hosts = self.headers.get_all('Host', [])
@@ -105,7 +109,7 @@ class Handler(BaseHTTPRequestHandler):
       return False
     if not write:
       return True
-    return (self.headers.get_all('Origin',[]) == ['http://'+hosts[0]] and
+    return (self.headers.get_all('Origin',[]) == [self.origin] and
             self.headers.get_all('X-Export-Token',[]) == [self.server.nonce])
 
   def do_GET(self):
@@ -127,7 +131,10 @@ class Handler(BaseHTTPRequestHandler):
         name,mime = STATIC[self.path]
         return self.reply(200,(ASSETS/name).read_bytes(),mime)
       if self.path == '/api/config':
-        result = {'defaults':jobs.defaults(),'token':self.server.nonce}
+        result = {'defaults':jobs.defaults(),'token':self.server.nonce,'session':jobs.session_state(),
+                  'lan':self.server.shared}
+      elif self.path == '/api/session':
+        result = jobs.session_state()
       elif self.path == '/api/indices':
         rows = jobs.es().cat.indices(format='json', h='index', expand_wildcards='open')
         names = sorted({r['index'] for r in rows})
@@ -161,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
       return self.reply(403,{'error':'Open the local app and refresh the page.'})
     try:
       url = urlsplit(self.path)
-      paths = ('/api/preview','/api/start','/api/filter')
+      paths = ('/api/connect','/api/disconnect','/api/preview','/api/start','/api/filter')
       if url.path not in paths:
         return self.reply(404,{'error':'Not found.'})
       sizes = self.headers.get_all('Content-Length',[])
@@ -183,7 +190,11 @@ class Handler(BaseHTTPRequestHandler):
           raise InputError('Invalid JSON form.') from exc
         if not isinstance(data,dict):
           raise InputError('Expected a form object.')
-        if url.path=='/api/preview':
+        if url.path=='/api/connect':
+          result = jobs.connect(data)
+        elif url.path=='/api/disconnect':
+          result = jobs.disconnect()
+        elif url.path=='/api/preview':
           result = jobs.preview(data)
         elif url.path=='/api/start':
           result = {'id':jobs.start(data.get('token'))}
@@ -205,12 +216,15 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--port',type=int,default=8765)
-  parser.add_argument('--host',default='127.0.0.1',help='127.0.0.1 (default) or 0.0.0.0 for LAN access')
+  parser.add_argument('--host',default='127.0.0.1',help='127.0.0.1 (default) or 0.0.0.0 for LAN testing')
   args = parser.parse_args()
   with LocalServer(args.host,args.port,LoadSettings(connect=False)) as server:
     host = lan_address() if server.shared else '127.0.0.1'
     link = f'http://{host}:{server.server_port}/'
     print(f'Open {link + "?key=" + server.nonce if server.shared else link} · Ctrl+C to stop',flush=True)
+    if server.shared:
+      print('LAN mode is plain HTTP for testing from another desk; credentials cross the home network '
+            'unencrypted. Use loopback for real work.',flush=True)
     try:
       server.serve_forever()
     except KeyboardInterrupt:

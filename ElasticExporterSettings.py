@@ -31,27 +31,29 @@ def _certificate_fingerprint(url):
   return hashlib.sha256(der).hexdigest()
 
 
-def create_client():
-  url = os.getenv('ELASTICSEARCH_URL')
-  if not url:
-    raise ValueError('ELASTICSEARCH_URL is required in .env')
-
+def make_client(url, username=None, password=None, fingerprint=None):
+  """Build a client from explicit values, so a browser session never has to write .env."""
   options: dict[str, Any] = {'http_compress': True}
-  username = os.getenv('ELASTICSEARCH_USERNAME')
-  password = os.getenv('ELASTICSEARCH_PASSWORD')
   if username or password:
     if not username or not password:
-      raise ValueError('ELASTICSEARCH_USERNAME and ELASTICSEARCH_PASSWORD must both be set')
+      raise ValueError('Username and password must both be set, or both empty')
     options['basic_auth'] = (username, password)
 
   if urlparse(url).scheme == 'https':
-    fingerprint = os.getenv('ELASTICSEARCH_CERT_FINGERPRINT')
     if not fingerprint:
       print('Trusting certificate fingerprint retrieved from %s (TOFU)' % urlparse(url).hostname)
       fingerprint = _certificate_fingerprint(url)
     options['ssl_assert_fingerprint'] = fingerprint
 
   return Elasticsearch([url], **options)
+
+
+def create_client():
+  url = os.getenv('ELASTICSEARCH_URL')
+  if not url:
+    raise ValueError('ELASTICSEARCH_URL is required in .env')
+  return make_client(url, os.getenv('ELASTICSEARCH_USERNAME'), os.getenv('ELASTICSEARCH_PASSWORD'),
+                     os.getenv('ELASTICSEARCH_CERT_FINGERPRINT'))
 
 
 def LoadSettings(env_file='.env', connect=True):
