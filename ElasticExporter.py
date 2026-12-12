@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep, strftime
 from collections import deque
-from elasticsearch import Elasticsearch
+from elasticsearch import Elasticsearch, NotFoundError
 from datetime import datetime
 import json, csv, os, sys
 import hashlib
@@ -515,7 +515,7 @@ def ExportIndex(es, settings, TimeSeries, ExcludeField = False, AllItems = True,
       ExcludeField = False #All in one export
       AllItems = True
 
-  if not es.indices.exists( index = settings['index_name'] ):
+  if not IndexExists(es, settings['index_name']):
     print ("Index does not exist : %s" % settings['index_name'] )
 
   #Create a check to see if all documents in this index have been exported
@@ -576,6 +576,16 @@ def CountExported(settings):
 
 
 #export events for an index
+def IndexExists(es, index_name):
+  # HEAD /<index> comes back as a body-less 400 on some clusters/proxies, which the client
+  # surfaces as BadRequestError(400, 'None') with no reason in it. A cat.indices GET answers
+  # the same question and carries a readable error body when the server does reject it.
+  try:
+    return bool(es.cat.indices(index=index_name, format='json', h='index', expand_wildcards='open'))
+  except NotFoundError:
+    return False
+
+
 def ProcessIndex(settings, AllItems = True):
     es = settings['es']
 
@@ -587,7 +597,7 @@ def ProcessIndex(settings, AllItems = True):
     # Tests to see if script should be called
     # 1. check if the index exists
     # 2. check for all.checksums in the folder
-    if es.indices.exists( index = settings['index_name'] ):
+    if IndexExists(es, settings['index_name']):
       if not os.path.exists(settings['all_checksum']):
         countItems = es.count(index=settings['index_name'], query=settings['query_filter'])
         matched = countItems['count']

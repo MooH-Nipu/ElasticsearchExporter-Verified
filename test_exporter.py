@@ -542,6 +542,16 @@ class ProcessIndexTests(unittest.TestCase):
         self.assertEqual("\r\x1b[2Kfirst long status\r\x1b[2Kdone\n", output.getvalue())
         self.assertNotIn("\\r", output.getvalue())
 
+    def test_index_exists_survives_bodyless_400_from_head(self):
+        """A cluster/proxy that answers HEAD /<index> with a body-less 400 used to abort the
+        whole run as BadRequestError(400, 'None') before the count was ever issued."""
+        es = Mock()
+        es.indices.exists.side_effect = BadRequestError("None", Mock(), None)
+        es.cat.indices.return_value = [{"index": "f5-bigip-2026.12.10"}]
+        self.assertTrue(ElasticExporter.IndexExists(es, "f5-bigip-*"))
+        es.cat.indices.return_value = []
+        self.assertFalse(ElasticExporter.IndexExists(es, "f5-bigip-*"))
+
     def test_rejecting_confirmation_aborts_before_export(self):
         with tempfile.TemporaryDirectory() as backup_folder:
             es = Mock()
