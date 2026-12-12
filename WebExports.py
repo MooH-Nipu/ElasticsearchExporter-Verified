@@ -167,7 +167,15 @@ class Jobs:
           closer = getattr(client, 'close', None)
           if callable(closer):
             closer()
-        raise InputError('Cannot use %s: %s' % (parsed.hostname, str(exc) if isinstance(exc, InputError) else type(exc).__name__)) from exc
+        if isinstance(exc, InputError):
+          detail = str(exc)
+        elif isinstance(exc, OSError):
+          # The request is made by this server, not the browser: the cluster must be reachable here.
+          detail = ('unreachable from this machine (%s) — start the exporter on a host that can reach it'
+                    % (exc.strerror or type(exc).__name__))
+        else:
+          detail = (str(exc).splitlines() or [''])[0][:200] or type(exc).__name__
+        raise InputError('Cannot use %s: %s' % (parsed.hostname, detail)) from exc
       self.previews.clear()  # Counts belong to the previous cluster; never reuse them.
       self._remember(client, url, username or '', 'form',
                      {'cluster_name': info.get('cluster_name', ''), 'version': version})
