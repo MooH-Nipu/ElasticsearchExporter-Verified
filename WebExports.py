@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from urllib.parse import urlsplit
 
 from elasticsearch import NotFoundError
 
@@ -101,12 +102,89 @@ class Jobs:
     self.previews = {}
     self.jobs = {}
     self.files = {}
+    # Credentials live in this process only: never written to disk, dropped on disconnect/restart.
+    self.session = None
+    if settings.get('es') is not None:
+      self._remember(settings['es'], os.getenv('ELASTICSEARCH_URL', ''), os.getenv('ELASTICSEARCH_USERNAME') or '', 'injected')
+
+  def _remember(self, client, url, username, source, info=None):
+    cluster = (info or {}).get('cluster_name', '')
+    version = ((info or {}).get('version') or {}).get('number', '')
+    self.session = dict(client=client, url=url, username=username, cluster=cluster, version=version, source=source)
 
   def es(self):
     with self.lock:
-      if self.settings.get('es') is None:
-        self.settings['es'] = config.create_client()
-      return self.settings['es']
+      if self.session is None:
+        self._connect_env()
+      if self.session is None:
+        raise InputError('Connect to Elasticsearch first.')
+      return self.session['client']
+
+  def _connect_env(self):
+    """A populated .env still works with no form: the CLI and browser share one settings file.
+    No network call here, so startup stays instant and an unreachable cluster is not a crash."""
+    if not os.getenv('ELASTICSEARCH_URL'):
+      return
+    try:
+      client = config.create_client()
+    except Exception:
+      return  # Unreachable or rejected .env must not crash startup; the form is the fallback.
+    self._remember(client, os.getenv('ELASTICSEARCH_URL', ''), os.getenv('ELASTICSEARCH_USERNAME') or '', '.env')
+
+  def session_state(self):
+    with self.lock:
+      if self.session is None:
+        self._connect_env()  # .env is read once, on first look; no network until it is used.
+      if self.session is None:
+        return {'connected': False, 'env_url': os.getenv('ELASTICSEARCH_URL') or ''}
+      return {'connected': True, 'url': self.session['url'], 'username': self.session['username'],
+              'cluster': self.session['cluster'], 'version': self.session['version'], 'source': self.session['source']}
+
+  def connect(self, data):
+    url = short(data.get('url'), 500).rstrip('/')
+    parsed = urlsplit(url)
+    if (parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.query or parsed.fragment
+        or parsed.path not in ('', '/') or '@' in parsed.netloc):
+      raise InputError('Enter a bare URL like https://host:9200, without a path or trailing query.')
+    username = short(data.get('username') or '', 200) or None
+    password = data.get('password') or ''
+    if not isinstance(password, str) or len(password) > 500 or '\x00' in password:
+      raise InputError('Invalid password.')
+    if bool(username) != bool(password):
+      raise InputError('Fill both username and password, or leave both empty.')
+    with self.lock:
+      if self.active.locked() or self.session is not None and any(j['state'] == 'running' for j in self.jobs.values()):
+        raise InputError('An export is running. Wait for it to finish before switching cluster.')
+      client = None
+      try:
+        client = config.make_client(url, username, password)
+        info = client.info()
+        version = info.get('version') if hasattr(info, 'get') else None
+        if not isinstance(version, dict) or not version.get('number'):
+          raise InputError('%s did not answer as Elasticsearch.' % parsed.hostname)
+      except Exception as exc:
+        if client is not None:
+          closer = getattr(client, 'close', None)
+          if callable(closer):
+            closer()
+        raise InputError('Cannot use %s: %s' % (parsed.hostname, str(exc) if isinstance(exc, InputError) else type(exc).__name__)) from exc
+      self.previews.clear()  # Counts belong to the previous cluster; never reuse them.
+      self._remember(client, url, username or '', 'form',
+                     {'cluster_name': info.get('cluster_name', ''), 'version': version})
+      return self.session_state()
+
+  def disconnect(self):
+    with self.lock:
+      if self.session is not None and self.session['source'] == 'form':
+        closer = getattr(self.session['client'], 'close', None)
+        if callable(closer):
+          try:
+            closer()
+          except Exception:
+            pass
+      self.session = None
+      self.previews.clear()
+      return {'connected': False}
 
   def defaults(self):
     return {k: self.settings[k] for k in ('index_name','output_name','output_format','timestamp','local_utc_offset','export_utc_offset','page_size','page_delay','request_timeout','pit_keepalive','resume','TimeSeries')}
@@ -210,7 +288,9 @@ class Jobs:
           job['progress'] = 'Checking '+index
 
         # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
-        signature = [os.getenv('ELASTICSEARCH_URL',''), os.getenv('ELASTICSEARCH_USERNAME',''), index,
+        with self.lock:
+          active = self.session or {}
+        signature = [active.get('url',''), active.get('username',''), index,
                      base['query_filter'], base['export_fields'], base.get('output_filter_field'), base.get('output_filter_value'),
                      base['timestamp'], base['export_utc_offset'], base['TimeSeries'], base['export-csv']]
         fingerprint = hashlib.sha256(json.dumps(signature,sort_keys=True,ensure_ascii=True).encode()).hexdigest()[:20]

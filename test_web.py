@@ -97,3 +97,43 @@ class WebTests(unittest.TestCase):
         job = next(j for j in self.jobs.history() if j['id'] == ident)
         self.assertEqual(self.jobs.artifact(job['files'][0]['id']).read_bytes().splitlines(), raw.splitlines()[:1])
         self.assertEqual(self.es.mock_calls, [])
+
+    def test_no_session_means_no_elasticsearch_call(self):
+        bare = Jobs(dict(self.jobs.settings, es=None))
+        with patch.dict(os.environ, {}, clear=True), self.assertRaises(InputError):
+            bare.preview({'index': 'logs-*'})
+        self.assertFalse(bare.session_state()['connected'])
+
+    def test_connect_validates_input_before_touching_the_network(self):
+        bare = Jobs(dict(self.jobs.settings, es=None))
+        for data in ({'url': '192.168.31.1:9200'}, {'url': 'https://host:9200/path'},
+                     {'url': 'https://host:9200', 'username': 'elastic'},
+                     {'url': 'https://user:pw@host:9200'}, {}):
+            with self.subTest(data=data), self.assertRaises(InputError), \
+                    patch('ElasticExporterSettings.make_client') as factory:
+                bare.connect(data)
+            factory.assert_not_called()
+
+    def test_connect_stores_session_in_memory_and_disconnect_drops_it(self):
+        bare = Jobs(dict(self.jobs.settings, es=None))
+        client = Mock()
+        client.info.return_value = {'cluster_name': 'lab', 'version': {'number': '8.13.0'}}
+        with patch('ElasticExporterSettings.make_client', return_value=client) as factory:
+            state = bare.connect({'url': 'https://192.168.31.1:9200', 'username': 'elastic', 'password': 'pw'})
+        factory.assert_called_once_with('https://192.168.31.1:9200', 'elastic', 'pw')
+        self.assertEqual((state['connected'], state['cluster'], state['version']), (True, 'lab', '8.13.0'))
+        self.assertEqual(state['source'], 'form')
+        self.assertIs(bare.es(), client)
+        self.assertEqual(bare.disconnect(), {'connected': False})
+        self.assertIsNone(bare.session)
+        client.close.assert_called_once()
+        self.assertFalse(os.path.exists('elasticsearch_session'))
+
+    def test_connect_refuses_a_non_elasticsearch_answer(self):
+        bare = Jobs(dict(self.jobs.settings, es=None))
+        client = Mock()
+        client.info.return_value = {'name': 'kibana'}
+        with patch('ElasticExporterSettings.make_client', return_value=client), self.assertRaises(InputError):
+            bare.connect({'url': 'https://host:9200'})
+        self.assertIsNone(bare.session)
+        client.close.assert_called_once()

@@ -7,7 +7,8 @@ const numeric = ['page_size', 'page_delay', 'request_timeout', 'local_utc_offset
 let token = '', previewToken = '', revision = 0, fieldRequest = 0, catalog = [], jobSnapshot = '', pollTimer;
 
 async function api(path, body, upload = false) {
-  const options = {cache: 'no-store', credentials: 'omit'};
+  // credentials: 'same-origin' keeps the LAN key cookie on API calls, not just page loads.
+  const options = {cache: 'no-store', credentials: 'same-origin'};
   if (body !== undefined) Object.assign(options, {method: 'POST', headers: {
     'Content-Type': upload ? 'application/octet-stream' : 'application/json', 'X-Export-Token': token
   }, body: upload ? body : JSON.stringify(body)});
@@ -16,11 +17,27 @@ async function api(path, body, upload = false) {
   if (!response.ok) throw Error(data.error || `Request failed (${response.status}).`);
   return data;
 }
+function setSession(session) {
+  const connected = Boolean(session && session.connected);
+  const chip = $('sessionChip');
+  chip.dataset.state = connected ? 'on' : 'off';
+  text('sessionText', connected ? `${session.cluster || session.url}${session.version ? ' · v' + session.version : ''}` : 'Not connected');
+  chip.title = connected ? `${session.url}${session.username ? ' as ' + session.username : ', no auth'}` : 'No cluster connected';
+  $('disconnect').hidden = !connected;
+  $('gate').hidden = connected;
+  $('workspace').hidden = !connected;
+}
 function invalidate() {
   revision++;
   previewToken = '';
   $('review').hidden = true;
   text('queryStatus', '');
+}
+function selectTab(name) {
+  for (const tab of ['query', 'jobs', 'files']) {
+    $('tab-' + tab).setAttribute('aria-selected', String(tab === name));
+    $(tab).hidden = tab !== name;
+  }
 }
 function addFilter(field = '') {
   invalidate();
@@ -89,6 +106,66 @@ function query() {
     name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
     exact_source: $('exactSource').checked, advanced};
 }
+function jobCard(job) {
+  const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
+  card.append(el('h3', `${job.label} · ${job.state}`));
+  if (job.progress) card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
+  for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
+  for (const f of job.files) {
+    const a = el('a', `${f.label}: ${f.name}`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a);
+  }
+  return card;
+}
+let historyRequest = 0;
+async function refreshJobs() {
+  const seq = ++historyRequest; clearTimeout(pollTimer);
+  try {
+    const jobs = await api('/api/jobs'); if (seq !== historyRequest) return;
+    const snapshot = JSON.stringify(jobs);
+    if (snapshot !== jobSnapshot) {
+      $('jobList').replaceChildren(...jobs.map(jobCard)); jobSnapshot = snapshot;
+      const before = $('source').value, choices = [new Option('Upload a file', '')];
+      for (const j of jobs) for (const f of j.files) if (/\.(csv|ndjson|jsonl|json)$/i.test(f.name)) choices.push(new Option(`${j.label} / ${f.label}: ${f.name}`, f.id));
+      $('source').replaceChildren(...choices); if (choices.some(o => o.value === before)) $('source').value = before; syncSource();
+    }
+    const busy = jobs.some(j => j.state === 'running');
+    text('jobStatus', busy ? 'Export in progress…' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
+    if (busy) pollTimer = setTimeout(refreshJobs, 650);
+  } catch (err) {
+    if (seq !== historyRequest) return; text('jobStatus', 'Cannot read job status. Reconnecting…'); pollTimer = setTimeout(refreshJobs, 3500);
+  }
+}
+function syncSource() { const upload = !$('source').value; $('uploadLabel').hidden = !upload; $('upload').required = upload; }
+async function enterWorkspace(session) {
+  setSession(session);
+  const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
+  for (const k of [...numeric, 'timestamp', 'pit_keepalive']) $(k).value = d[k];
+  $('index').value = d.index_name || ''; $('name').value = d.output_name || ''; $('format').value = d.output_format;
+  for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
+  syncZone(); syncShape(); syncSource(); $('preview').disabled = $('postFilter').querySelector('button').disabled = false;
+  refreshJobs();
+  text('discovery', 'Looking up indices…');
+  try {
+    const names = await api('/api/indices'); $('choices').replaceChildren(...names.map(n => new Option(n, n)));
+    text('discovery', names.length ? 'Pick a suggestion or type an index or wildcard.' : 'No indices listed. You can still type an index or wildcard.');
+  } catch { text('discovery', 'Index discovery unavailable. Type an index if you have read access, or filter an existing file.'); }
+}
+$('connectForm').onsubmit = async e => {
+  e.preventDefault(); $('connect').disabled = true; text('connectStatus', 'Testing the cluster…');
+  try {
+    const session = await api('/api/connect', {url: $('esUrl').value.trim(), username: $('esUser').value.trim(), password: $('esPass').value});
+    $('esPass').value = ''; text('connectStatus', '');
+    await enterWorkspace(session);
+  } catch (err) { text('connectStatus', err.message); }
+  finally { $('connect').disabled = false; }
+};
+$('disconnect').onclick = async () => {
+  $('disconnect').disabled = true;
+  try { setSession(await api('/api/disconnect', {})); $('esUrl').value = ''; $('esUser').value = ''; $('esPass').value = ''; }
+  catch (err) { text('queryStatus', err.message); }
+  finally { $('disconnect').disabled = false; }
+};
+for (const name of ['query', 'jobs', 'files']) $('tab-' + name).onclick = () => selectTab(name);
 $('browse').onclick = loadFields;
 $('index').oninput = () => {
   fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
@@ -119,43 +196,9 @@ $('run').onclick = async () => {
   const approved = previewToken; $('run').disabled = true;
   try {
     await api('/api/start', {token: approved}); invalidate(); text('queryStatus', 'Export started. Follow progress in Results.');
-    $('jobs').scrollIntoView(); refreshJobs();
+    selectTab('jobs'); refreshJobs();
   } catch (err) { invalidate(); text('queryStatus', `${err.message} Count again to confirm.`); }
 };
-function jobCard(job) {
-  const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
-  card.append(el('h3', `${job.label} · ${job.state}`));
-  if (job.progress) {
-    // The ASCII bar duplicates the state field and clips on narrow screens.
-    const line = el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: '));
-    line.className = 'progress'; card.append(line);
-  }
-  for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
-  for (const f of job.files) {
-    const a = el('a', `${f.label}: ${f.name}`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a);
-  }
-  return card;
-}
-let historyRequest = 0;
-async function refreshJobs() {
-  const seq = ++historyRequest; clearTimeout(pollTimer);
-  try {
-    const jobs = await api('/api/jobs'); if (seq !== historyRequest) return;
-    const snapshot = JSON.stringify(jobs);
-    if (snapshot !== jobSnapshot) {
-      $('jobList').replaceChildren(...jobs.map(jobCard)); jobSnapshot = snapshot;
-      const before = $('source').value, choices = [new Option('Upload a file', '')];
-      for (const j of jobs) for (const f of j.files) if (/\.(csv|ndjson|jsonl|json)$/i.test(f.name)) choices.push(new Option(`${j.label} / ${f.label}: ${f.name}`, f.id));
-      $('source').replaceChildren(...choices); if (choices.some(o => o.value === before)) $('source').value = before; syncSource();
-    }
-    const busy = jobs.some(j => j.state === 'running');
-    text('jobStatus', busy ? 'Export in progress…' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
-    if (busy) pollTimer = setTimeout(refreshJobs, 650);
-  } catch (err) {
-    if (seq !== historyRequest) return; text('jobStatus', 'Cannot read job status. Reconnecting…'); pollTimer = setTimeout(refreshJobs, 3500);
-  }
-}
-function syncSource() { const upload = !$('source').value; $('uploadLabel').hidden = !upload; $('upload').required = upload; }
 $('source').onchange = syncSource;
 $('postFilter').onsubmit = async e => {
   e.preventDefault(); const button = e.submitter || $('postFilter').querySelector('button'); button.disabled = true;
@@ -167,23 +210,17 @@ $('postFilter').onsubmit = async e => {
       const file = $('upload').files[0]; if (!file || file.size > 512 * 1024 * 1024) throw Error('Choose a file of 512 MiB or less.');
       await api('/api/filter?' + new URLSearchParams({...opts, file: file.name}), file, true);
     }
-    text('filterStatus', 'Filtered file ready in Results.'); await refreshJobs(); $('jobs').scrollIntoView();
+    text('filterStatus', 'Filtered file ready in Results.'); await refreshJobs(); selectTab('jobs');
   } catch (err) { text('filterStatus', err.message); } finally { button.disabled = false; }
 };
 async function init() {
   $('preview').disabled = $('postFilter').querySelector('button').disabled = true;
   try {
-    const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
-    for (const k of [...numeric, 'timestamp', 'pit_keepalive']) $(k).value = d[k];
-    $('index').value = d.index_name || ''; $('name').value = d.output_name || ''; $('format').value = d.output_format;
-    for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
-    syncZone(); syncShape(); syncSource(); $('preview').disabled = $('postFilter').querySelector('button').disabled = false;
-    refreshJobs();
-  } catch { text('queryStatus', 'Cannot load local settings. Restart the exporter and reload this page.'); return; }
-  text('discovery', 'Looking up indices…');
-  try {
-    const names = await api('/api/indices'); $('choices').replaceChildren(...names.map(n => new Option(n, n)));
-    text('discovery', names.length ? 'Pick a suggestion or type an index or wildcard.' : 'No indices listed. You can type an index or wildcard.');
-  } catch { text('discovery', 'Index discovery unavailable. Type an index if you have read access, or filter an existing file below.'); }
+    const cfg = await api('/api/config'); token = cfg.token;
+    if (cfg.lan) text('connectNote', 'LAN test mode: this page is plain HTTP, so a password would cross your home network unencrypted. Use loopback for real credentials.');
+    if (cfg.session && cfg.session.env_url) $('esUrl').value = cfg.session.env_url;
+    if (cfg.session && cfg.session.connected) { await enterWorkspace(cfg.session); return; }
+    setSession(null);
+  } catch { text('connectStatus', 'Cannot load local settings. Restart the exporter and reload this page.'); }
 }
 init();
