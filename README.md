@@ -4,7 +4,8 @@ Export Elasticsearch documents to NDJSON or CSV from a local browser or from the
 
 ## Features
 
-- Local browser workspace: index and field discovery, query builder, count preview, progress, and downloads
+- Local browser workspace: connection form, index and field discovery, query builder, count preview, progress, and downloads
+- Three-tab dark workspace (Export, Results, Filter a file) that stays usable at 390 px
 - Elasticsearch index discovery with grouped wildcard choices such as `hids-*`
 - Interactive WIB (`UTC+7`) time range converted to UTC for Elasticsearch
 - Command-line date, output-name, document-filter, and source-field selection
@@ -20,8 +21,9 @@ Export Elasticsearch documents to NDJSON or CSV from a local browser or from the
 ## Requirements
 
 - Python 3.9+
-- Direct access to Elasticsearch REST API, normally port `9200`
+- Direct access to the Elasticsearch REST API, normally port `9200` — **from the machine running the exporter**, not from your browser
 - Elasticsearch credentials when authentication is enabled
+- A modern browser for the web UI (no build step, no Node, no external CDN)
 
 Do not point `ELASTICSEARCH_URL` at Kibana, normally port `5601`.
 
@@ -52,6 +54,8 @@ cp .env.example .env
 ```
 
 ## Configuration
+
+Both interfaces read the same `.env`. The CLI needs one; the web UI does not, because its first screen asks for the cluster URL and credentials. A `.env` is still the fastest way in when it is already filled.
 
 Copy `.env.example` to `.env`, then edit it:
 
@@ -114,13 +118,45 @@ ELASTICSEARCH_CERT_FINGERPRINT=AA:BB:CC:DD
 python ElasticExporterWeb.py
 ```
 
-Open <http://127.0.0.1:8765/>. The first screen asks for the cluster URL plus username and password, tests the connection, and only then reveals the workspace. Credentials stay in the server process memory for that session: they are never written to disk, and Disconnect or a restart clears them. A populated `.env` still connects with no form.
+Options:
 
-The browser workspace covers everything the CLI does: index and wildcard selection with grouped suggestions, field discovery, time range, include/exclude filters with AND/OR logic, field projection, NDJSON or CSV output, advanced paging and timezone settings, a match count before anything is written, live progress, resume, checksums, downloads, and filtering an existing file. `--port` changes the port.
+```text
+--port <number>   Port to listen on (default 8765)
+--host <address>  127.0.0.1 (default) or 0.0.0.0 for access from another PC
+```
 
-To reach it from another PC, start it with `--host 0.0.0.0` and open the `?key=...` link it prints; that one visit sets an HttpOnly cookie and drops the key from the URL. Without the key, requests get 403, and accepted `Host` headers are limited to loopback and private IPs. This is plain HTTP for testing from another desk on your own network — not a deployment.
+Open <http://127.0.0.1:8765/>.
 
-The server binds `127.0.0.1` unless `--host` says otherwise, rejects foreign `Host`/`Origin` headers, and serves `/app.js` and `/app.css` from disk, so protect the folder like any local credential store. It never sends the password or file paths back to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
+**Connecting.** The first screen asks for the cluster URL plus username and password, tests the connection with a real `GET /`, and only then reveals the workspace. No `.env` is required; if one is filled in, the exporter connects with it automatically and skips the form. Credentials stay in the server process memory for that session: never written to disk, and Disconnect or a restart clears them. The password is never sent back to the browser.
+
+**Workspace.** Three tabs: Export, Results, and Filter a file. Export covers index and wildcard selection with grouped suggestions, field discovery, time range, include/exclude filters with AND/OR logic, field projection, NDJSON or CSV, advanced paging and timezone settings, a match count before anything is written, and a review panel showing the generated query. Results shows live progress, per-index counts, resume state, checksums, and download links. Filter a file runs the streaming post-filter on an uploaded CSV or NDJSON without touching Elasticsearch.
+
+**Reaching it from another PC** (testing only):
+
+```bash
+python ElasticExporterWeb.py --host 0.0.0.0
+```
+
+It prints a link containing a one-time `?key=...`. Opening that link sets an HttpOnly, `SameSite=Strict` cookie and redirects to the clean URL, so the key does not stay in the address bar or history. In LAN mode, requests without that cookie get `403`, write requests additionally need the `X-Export-Token` header plus a matching `Origin`, and accepted `Host` headers are limited to loopback and private IP ranges. This is plain HTTP for testing from another desk on your own network — not a deployment, because the password crosses the network unencrypted.
+
+**Security posture.** The server binds `127.0.0.1` unless `--host` says otherwise, rejects foreign `Host` and `Origin` headers, and serves `web/` from disk, so protect the folder like any local credential store. It never sends the password or server-side file paths to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
+
+### `Cannot use <host>: unreachable from this machine`
+
+The exporter, not your browser, opens the connection. That message means the machine running `ElasticExporterWeb.py` cannot reach the cluster, even though your PC may be able to.
+
+```bash
+ip route get 172.20.250.43     # which interface is chosen
+nc -vz 172.20.250.43 9200      # TCP reachability from this host
+```
+
+Common causes:
+
+- The cluster sits on a VPN or office segment this host has no route to.
+- The target range collides with a Docker bridge network, so packets go to a local bridge instead of the gateway. Compare `docker network inspect <name>` subnets against the cluster IP.
+- A firewall allows your PC but not this server.
+
+Fix the route, or run the exporter on a host that can already reach the cluster and open its UI from your PC.
 
 ## Run exporter
 
@@ -376,21 +412,29 @@ Supported input extensions: `.csv`, `.ndjson`, `.jsonl`, and newline-delimited `
 python -m unittest -v
 ```
 
-Tests use mocks and temporary files. They do not require a live Elasticsearch cluster.
+Tests use mocks and temporary files. They do not require a live Elasticsearch cluster, network access, or a `.env`.
+
+| File | Covers |
+| --- | --- |
+| `test_exporter.py` | Paging, checksums, CSV conversion, settings and certificate handling |
+| `test_filter_export.py` | Streaming post-export filter |
+| `test_web.py` | Web job state, connect/disconnect session handling, upload validation, output verification |
 
 ## Project files
 
 ```text
 ElasticExporterWeb.py      Local browser interface (stdlib HTTP server)
-WebExports.py              Web job state, validation, and output verification
-web/                       Browser page, stylesheet, and script
+WebExports.py              Web job state, connection session, validation, and output verification
+web/index.html             Workspace markup: connect gate, three tabs, all forms
+web/app.js                 Browser logic: API calls, query builder, job polling, uploads
+web/app.css                Dark theme, responsive layout, focus and status styles
 ElasticExporterCLI.py      Interactive CLI and query construction
 ElasticExporterSettings.py  .env loading, TLS, and client settings
 ElasticExporter.py          PIT export, progress, output, checksum, and CSV logic
 FilterExport.py             Streaming post-export filter
 test_exporter.py            Exporter and configuration tests
 test_filter_export.py       Post-filter tests
-test_web.py                 Web job, checksum, and validation regressions
+test_web.py                 Web job, connection, checksum, and validation regressions
 .env.example                Configuration template
 ```
 
