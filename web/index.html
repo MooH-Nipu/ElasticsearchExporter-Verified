@@ -42,22 +42,31 @@
     <div class="head"><div><p class="eyebrow">Elasticsearch</p><h2>Export documents</h2></div>
       <p>Choose an index, narrow the query, then count matches before anything is written.</p></div>
     <form id="export">
-      <fieldset><legend>1 · Index</legend>
-        <div class="row"><input id="index" list="choices" placeholder="logs-*" required maxlength="253" autocomplete="off" aria-label="Index or wildcard"><datalist id="choices"></datalist><button type="button" id="browse">Show fields</button></div>
+      <fieldset><legend>1 · Index &amp; fields</legend>
+        <div class="row"><label for="index">Available indices<select id="index" required><option value="">Choose an index…</option><option value=":custom">Custom index or wildcard…</option></select></label><button type="button" id="refreshIndices">Refresh indices</button></div>
+        <label id="customIndexLabel" for="customIndex" hidden>Index or wildcard<input id="customIndex" placeholder="logs-*" maxlength="253" autocomplete="off"></label>
         <p class="statusline" id="discovery" role="status"></p>
-        <details id="dictionary"><summary>Field browser</summary>
-          <label for="findField">Search field names<input type="search" id="findField" placeholder="Search fields…"></label>
-          <p class="statusline" id="fieldStatus" role="status">Choose an index to load its fields.</p>
+        <details id="dictionary"><summary>Fields in selected index</summary>
+          <div class="row"><label for="findField">Search field names<input type="search" id="findField" placeholder="Search fields…"></label><button type="button" id="browse">Reload fields</button></div>
+          <p class="statusline" id="fieldStatus" role="status">Choose an index to load its fields automatically.</p>
           <ul id="dictionaryList"></ul></details>
       </fieldset>
-      <fieldset><legend>2 · Query</legend>
-        <div class="grid"><label for="start">Start time<input id="start" placeholder="YYYY-MM-DD HH:MM:SS"></label>
-          <label for="end">End time<input id="end" placeholder="YYYY-MM-DD HH:MM:SS"></label></div>
-        <p class="statusline" id="zone">Leave both blank for all dates. Explicit offsets and Z are accepted.</p>
-        <datalist id="fieldChoices"></datalist><div id="filters"></div>
-        <button type="button" id="addFilter">Add filter</button>
-        <label class="inline">Match included filters <select id="logic"><option value="and">All (AND)</option><option value="or">Any (OR)</option></select></label>
-        <label class="check"><input type="checkbox" id="exactSource">Verify the exact source value before writing (needs one non-wildcard include filter)</label>
+      <fieldset><legend>2 · Query &amp; time</legend>
+        <label for="expression">Query <small>Optional. Field:value with AND, OR, NOT and parentheses. Names must match this index.</small>
+          <textarea id="expression" rows="3" maxlength="8192" spellcheck="false" placeholder='waf.scr: "192.168.31.1" and waf.desti: "192.168.31.2"' aria-describedby="queryHelp"></textarea></label>
+        <p class="statusline" id="queryHelp">Quoted text matches a phrase; keyword and IP fields use exact values. Unquoted * and ? match patterns on text/keyword fields; field:* checks existence. Full Kibana KQL and Lucene syntax are not supported.</p>
+        <div class="grid"><label for="timePreset">Time range<select id="timePreset"><option value="all">All dates</option><option value="15m">Last 15 minutes</option><option value="1h">Last hour</option><option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="today">Today</option><option value="yesterday">Yesterday</option><option value="custom">Custom range…</option></select></label>
+          <label for="timestamp">Timestamp field<select id="timestamp"><option value="">Choose an index first…</option></select></label></div>
+        <div class="grid" id="timeBounds" hidden><label for="start">Start time<input id="start" type="datetime-local" step="0.001"></label>
+          <label for="end">End time (inclusive)<input id="end" type="datetime-local" step="0.001"></label></div>
+        <p class="statusline" id="zone"></p>
+        <details id="extraFilters"><summary>Additional include / exclude filters</summary>
+          <p class="statusline">Combined with the query above using AND.</p>
+          <datalist id="fieldChoices"></datalist><div id="filters"></div>
+          <button type="button" id="addFilter">Add filter</button>
+          <label class="inline">Match included filters <select id="logic"><option value="and">All (AND)</option><option value="or">Any (OR)</option></select></label>
+          <label class="check"><input type="checkbox" id="exactSource">Verify the exact source value before writing (needs one non-wildcard include filter)</label>
+        </details>
       </fieldset>
       <fieldset><legend>3 · Output</legend>
         <div class="grid"><label>Format<select id="format"><option value="json">NDJSON</option><option value="csv">CSV (flattened)</option></select></label>
@@ -67,7 +76,6 @@
           <label>Export subfolder<input id="folder" placeholder="exports"></label></div>
         <details><summary>Advanced</summary>
           <div class="grid3">
-            <label>Timestamp field<input id="timestamp" list="fieldChoices"></label>
             <label>Page size<input type="number" id="page_size" min="100" max="10000"></label>
             <label>Page delay (s)<input type="number" id="page_delay" min="0" max="60" step="any"></label>
             <label>Request timeout (s)<input type="number" id="request_timeout" min="1" max="3600"></label>
