@@ -39,6 +39,14 @@ vm.runInContext(source.slice(source.indexOf('async function loadFields('), sourc
   await context.loadFields();
   assert.equal($('timestamp').value, 'event.created');
   assert.equal($('TimeSeries').checked, false);
+  const originalApi = context.api, replies = [];
+  context.api = () => new Promise(resolve => replies.push(resolve));
+  const first = context.loadFields(), second = context.loadFields();
+  replies[1](fields); await second;
+  replies[0]([{name: 'obsolete', type: 'date'}]); await first;
+  assert.equal($('timestamp').value, 'event.created');
+  assert.equal($('TimeSeries').checked, false);
+  context.api = originalApi;
   await context.loadFields(false);
   assert.equal($('timestamp').value, '@timestamp');
   assert.equal($('TimeSeries').checked, true);
