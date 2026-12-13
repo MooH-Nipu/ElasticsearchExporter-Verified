@@ -12,6 +12,34 @@ import ElasticExporterCLI
 import ElasticExporterSettings
 
 
+class ExportFailureTests(unittest.TestCase):
+    def test_incomplete_group_list_returns_available_buckets(self):
+        es = Mock()
+        es.search.return_value = {
+            "timed_out": False,
+            "aggregations": {
+                "host": {
+                    "sum_other_doc_count": 2,
+                    "buckets": [{"key": "alpha", "doc_count": 3}],
+                }
+            },
+        }
+        settings = {"field_name": "host", "query_filter": {"match_all": {}}}
+        self.assertEqual(
+            {"alpha": 3}, ElasticExporter.GetListGroups(es, "logs", settings)
+        )
+
+    def test_checksum_io_error_raises_instead_of_exiting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(OSError):
+                ElasticExporter.CalcChecksum(os.path.join(folder, "missing.ndjson"))
+
+    def test_checksum_interrupt_propagates(self):
+        with patch("ExportArtifacts.open", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            ElasticExporter.CalcChecksum("partial.ndjson")
+
+
 class QueryConfigTests(unittest.TestCase):
     def test_parse_filter_specs_preserves_equals_in_value(self):
         self.assertEqual(
@@ -449,6 +477,24 @@ class QueryConfigTests(unittest.TestCase):
             ["hids-*", "logs-single"],
             ElasticExporterCLI.index_choices(indexes),
         )
+
+    def test_index_choices_preserve_dynamic_family_names(self):
+        indexes = ['aria-archives-213123', 'aria-archives-213124', 'aria-waf-2026.12.12',
+            'aria-waf-2026.12.13', 'f5-bigip-2026-12-12', 'f5-bigip-2026-12-13',
+            'rollover-000001', 'rollover-000002', 'custom-east', 'custom-west', 'standalone']
+        self.assertEqual(ElasticExporterCLI.index_choices(indexes),
+            ['aria-archives-*', 'aria-waf-*', 'f5-bigip-*', 'rollover-*',
+             'custom-east', 'custom-west', 'standalone'])
+
+    def test_index_choices_do_not_narrow_a_wildcard_over_singleton(self):
+        self.assertEqual(ElasticExporterCLI.index_choices(['logs-1', 'logs-2', 'logs-static']),
+            ['logs-1', 'logs-2', 'logs-static'])
+        self.assertEqual(ElasticExporterCLI.index_choices(['service-1', 'service-1']), ['service-1'])
+
+    def test_index_choices_do_not_overlap_nested_families(self):
+        indexes = ['logs-1', 'logs-2', 'logs-audit-1', 'logs-audit-2']
+        self.assertEqual(ElasticExporterCLI.index_choices(indexes),
+            ['logs-audit-*', 'logs-1', 'logs-2'])
 
     def test_select_index_returns_selected_group(self):
         es = Mock()

@@ -6,6 +6,7 @@ const number = n => n.toLocaleString();
 const numeric = ['page_size', 'page_delay', 'request_timeout', 'local_utc_offset', 'export_utc_offset'];
 let token = '', previewToken = '', revision = 0, fieldRequest = 0, indexRequest = 0, catalog = [], jobSnapshot = '', pollTimer, fieldTimer;
 let defaultTimestamp = '@timestamp', defaultTimeSeries = true;
+let fieldsLoading = false, exportBusy = false;
 const selectedIndex = () => ($('index').value === ':custom' ? $('customIndex').value : $('index').value).trim();
 
 async function api(path, body, upload = false) {
@@ -35,6 +36,7 @@ function setSession(session) {
 function invalidate() {
   revision++;
   previewToken = '';
+  $('run').disabled = true;
   $('review').hidden = true;
   text('queryStatus', '');
 }
@@ -85,7 +87,8 @@ async function loadFields(preserve = true) {
   const index = selectedIndex();
   if (!index) return;
   const previous = preserve ? $('timestamp').value || defaultTimestamp : defaultTimestamp;
-  resetFields(preserve); const seq = fieldRequest;
+  invalidate(); resetFields(preserve); const seq = fieldRequest;
+  fieldsLoading = true;
   $('dictionary').open = true; text('fieldStatus', 'Loading searchable fields…');
   try {
     const fields = await api('/api/fields?' + new URLSearchParams({index}));
@@ -99,8 +102,10 @@ async function loadFields(preserve = true) {
     $('resume').disabled = !$('TimeSeries').checked;
     syncTime(); showFields(); invalidate();
   } catch (e) { if (seq === fieldRequest) { text('fieldStatus', e.message); syncTime(); } }
+  finally { if (seq === fieldRequest) fieldsLoading = false; }
 }
 function resetFields(preserve = false) {
+  fieldsLoading = false;
   fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
   if (!preserve) $('timestamp').replaceChildren(new Option('Choose an index to load date fields', ''));
   $('timestamp').disabled = true;
@@ -113,7 +118,7 @@ function indexChanged(preserve = false) {
   if (selectedIndex()) loadFields(preserve); else resetFields();
 }
 async function loadIndices(preferred = selectedIndex()) {
-  const seq = ++indexRequest; $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = true; text('discovery', 'Looking up indices…');
+  invalidate(); const seq = ++indexRequest; $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = true; text('discovery', 'Looking up indices…');
   try {
     const names = await api('/api/indices'); if (seq !== indexRequest) return;
     $('index').replaceChildren(new Option('Choose an index…', ''), ...names.map(n => new Option(n, n)), new Option('Custom index or wildcard…', ':custom'));
@@ -121,7 +126,7 @@ async function loadIndices(preferred = selectedIndex()) {
       $('index').value = names.includes(preferred) ? preferred : ':custom';
       if (!names.includes(preferred)) $('customIndex').value = preferred;
     }
-    text('discovery', names.length ? `${number(names.length)} indices / patterns available. Fields load when you choose one.` : 'No indices listed. Try a custom index if your account has read access.');
+    text('discovery', names.length ? `${number(names.length)} index groups / standalone indices. Rolling indices are grouped automatically; use Custom for one exact index.` : 'No indices listed. Try a custom index if your account has read access.');
     indexChanged(true);
   } catch (err) {
     if (seq !== indexRequest) return;
@@ -176,13 +181,67 @@ function query() {
     name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
     exact_source: $('exactSource').checked, advanced};
 }
+let outputReady = false, savingRoot = false;
+const bytes = n => {
+  if (!Number.isSafeInteger(n) || n < 0) return 'unknown';
+  for (const [unit, scale] of [['TiB', 2**40], ['GiB', 2**30], ['MiB', 2**20], ['KiB', 1024]])
+    if (n >= scale) return `${(n / scale).toFixed(1)} ${unit}`;
+  return `${n} B`;
+};
+function applyRoot(cfg) {
+  outputReady = cfg.output_ready === true; $('outputRoot').value = cfg.output_root;
+  text('rootStatus', `${cfg.output_root} · Free space: ${bytes(cfg.output_free_bytes)}. ${cfg.output_warning || ''}`);
+}
+$('saveRoot').onclick = async () => {
+  if (savingRoot || exportBusy) return;
+  invalidate(); savingRoot = $('saveRoot').disabled = true;
+  try { applyRoot(await api('/api/output-root', {root: $('outputRoot').value})); }
+  catch (e) { outputReady = false; text('rootStatus', e.message); }
+  finally { invalidate(); savingRoot = false; $('saveRoot').disabled = exportBusy; }
+};
+function pathRow(path) {
+  const row = el('div', ''), label = el('code', path), copy = el('button', 'Copy path'), status = el('span', '');
+  row.className = 'artifactPath'; copy.type = 'button'; copy.setAttribute('aria-label', `Copy path: ${path}`); status.setAttribute('role', 'status');
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(path); status.textContent = 'Copied.'; }
+    catch { const range = document.createRange(); range.selectNodeContents(label); const selection = window.getSelection();
+      selection.removeAllRanges(); selection.addRange(range); status.textContent = 'Clipboard unavailable. Copy the selected path manually.'; }
+  };
+  row.append(label, copy, status); return row;
+}
+const artifactControls = new Map();
+function artifactControl(job, f) {
+  if (artifactControls.has(f.id)) return artifactControls.get(f.id);
+  const row = el('div', ''), button = el('button', 'Save to this device'), status = el('span', '');
+  button.type = 'button'; button.disabled = !globalThis.ExporterTransfer.canSaveArtifact(); button.setAttribute('aria-label', `Save to this device: ${f.name}`);
+  status.setAttribute('role', 'status'); if (button.disabled) status.textContent = 'Folder saving requires a supported browser on HTTPS or localhost. Use the download link instead.';
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true; status.textContent = 'Choose a folder…';
+    try { const name = await globalThis.ExporterTransfer.saveArtifact(f, job.id, n => { status.textContent = `${bytes(n)} of ${bytes(f.size)}`; }); status.textContent = `Saved: ${name}`; }
+    catch (e) { status.textContent = `Not saved: ${e.message}. Source remains on exporter.`; }
+    finally { button.disabled = false; }
+  };
+  row.className = 'deviceCopy'; row.append(button, status); artifactControls.set(f.id, row); return row;
+}
 function jobCard(job) {
   const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
   card.append(el('h3', `${job.label} · ${job.state}`));
   if (job.progress) card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
+  if (['running', 'pausing', 'paused'].includes(job.state)) {
+    const button = el('button', job.state === 'paused' ? 'Resume export' : job.state === 'pausing' ? 'Pausing…' : 'Pause export');
+    button.type = 'button'; button.dataset.job = job.id; button.disabled = job.state === 'pausing' || !job.pause_supported;
+    button.onclick = async () => {
+      button.disabled = true;
+      try { await api('/api/control', {id: job.id, action: job.state === 'paused' ? 'resume' : 'pause'}); await refreshJobs(); }
+      catch (err) { await refreshJobs(); text('jobStatus', err.message); button.disabled = false; }
+    };
+    card.append(button, el('p', job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
+  }
   for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
+  for (const path of job.paths || []) card.append(pathRow(path));
   for (const f of job.files) {
-    const a = el('a', `${f.label}: ${f.name}`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a);
+    const a = el('a', `${f.label}: ${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a); if (f.path && !job.paths?.includes(f.path)) card.append(pathRow(f.path)); card.append(artifactControl(job, f));
   }
   return card;
 }
@@ -193,13 +252,19 @@ async function refreshJobs() {
     const jobs = await api('/api/jobs'); if (seq !== historyRequest) return;
     const snapshot = JSON.stringify(jobs);
     if (snapshot !== jobSnapshot) {
+      const focusedJob = document.activeElement?.dataset.job;
       $('jobList').replaceChildren(...jobs.map(jobCard)); jobSnapshot = snapshot;
+      if (focusedJob) [...$('jobList').querySelectorAll('button')].find(b => b.dataset.job === focusedJob && !b.disabled)?.focus({preventScroll: true});
       const before = $('source').value, choices = [new Option('Upload a file', '')];
       for (const j of jobs) for (const f of j.files) if (/\.(csv|ndjson|jsonl|json)$/i.test(f.name)) choices.push(new Option(`${j.label} / ${f.label}: ${f.name}`, f.id));
       $('source').replaceChildren(...choices); if (choices.some(o => o.value === before)) $('source').value = before; syncSource();
     }
-    const busy = jobs.some(j => j.state === 'running');
-    text('jobStatus', busy ? 'Export in progress…' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
+    const busy = jobs.some(j => ['running', 'pausing'].includes(j.state));
+    exportBusy = jobs.some(j => ['running', 'pausing', 'paused'].includes(j.state));
+    $('saveRoot').disabled = exportBusy || savingRoot;
+    $('run').disabled = !previewToken || exportBusy || !outputReady || savingRoot;
+    $('disconnect').disabled = exportBusy;
+    text('jobStatus', busy ? 'Export in progress…' : exportBusy ? 'Export paused. Resume it below before starting another job.' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
     if (busy) pollTimer = setTimeout(refreshJobs, 650);
   } catch {
     if (seq !== historyRequest) return; text('jobStatus', 'Cannot read job status. Reconnecting…'); pollTimer = setTimeout(refreshJobs, 3500);
@@ -208,7 +273,7 @@ async function refreshJobs() {
 function syncSource() { const upload = !$('source').value; $('uploadLabel').hidden = !upload; $('upload').required = upload; }
 async function enterWorkspace(session) {
   setSession(session);
-  const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
+  const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults; applyRoot(cfg);
   for (const k of [...numeric, 'pit_keepalive']) $(k).value = d[k];
   defaultTimestamp = d.timestamp; defaultTimeSeries = d.TimeSeries; $('name').value = d.output_name || ''; $('format').value = d.output_format;
   for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
@@ -236,7 +301,8 @@ $('browse').onclick = () => loadFields();
 $('index').onchange = () => indexChanged();
 $('refreshIndices').onclick = () => loadIndices(selectedIndex());
 $('customIndex').oninput = () => {
-  resetFields(); clearTimeout(fieldTimer); fieldTimer = setTimeout(() => loadFields(false), 400);
+  resetFields(); invalidate(); fieldsLoading = Boolean(selectedIndex());
+  clearTimeout(fieldTimer); fieldTimer = setTimeout(() => loadFields(false), 400);
 };
 $('timePreset').onchange = syncTime;
 for (const id of ['start', 'end']) $(id).oninput = () => { $('end').setCustomValidity(''); };
@@ -248,7 +314,15 @@ $('TimeSeries').onchange = () => { $('resume').disabled = !$('TimeSeries').check
 $('export').addEventListener('input', e => { if (e.target.id !== 'findField') invalidate(); });
 $('export').addEventListener('change', e => { if (e.target.id !== 'findField') invalidate(); });
 $('export').onsubmit = async e => {
-  e.preventDefault(); invalidate(); const seq = revision; $('preview').disabled = true;
+  e.preventDefault(); invalidate();
+  if (fieldsLoading || $('index').disabled) { text('queryStatus', 'Index fields are still loading. Wait, then count matches again.'); return; }
+  const invalid = $('export').querySelector('input:invalid, select:invalid, textarea:invalid');
+  if (invalid) {
+    for (let p = invalid.parentElement; p; p = p.parentElement) if (p.tagName === 'DETAILS') p.open = true;
+    text('queryStatus', `${invalid.labels[0]?.firstChild.textContent.trim() || invalid.id}: ${invalid.validationMessage}`);
+    invalid.focus(); invalid.reportValidity(); return;
+  }
+  const seq = revision; $('preview').disabled = true; text('preview', 'Counting…');
   text('queryStatus', 'Counting matches. No files have been written.');
   try {
     const p = await api('/api/preview', query());
@@ -256,17 +330,20 @@ $('export').onsubmit = async e => {
     previewToken = p.token; text('count', `${number(p.total)} matching document${p.total === 1 ? '' : 's'}`);
     $('breakdown').replaceChildren(...Object.entries(p.counts).map(([index, n]) => el('li', `${index}: ${number(n)}`)));
     text('dsl', JSON.stringify(p.query, null, 2)); text('queryStatus', p.warning || 'Count complete. Nothing has been written.');
-    $('review').hidden = false; $('run').disabled = false; $('run').focus();
+    text('plannedRoot', `Exporter folder: ${p.output_root} · Free space: ${bytes(p.output_free_bytes)}`);
+    $('plannedPaths').replaceChildren(...(p.output_paths || []).map(pathRow));
+    $('review').hidden = false; $('run').disabled = exportBusy || !outputReady || savingRoot;
   } catch (err) { if (seq === revision) text('queryStatus', err.message); }
-  finally { $('preview').disabled = false; }
+  finally { $('preview').disabled = false; text('preview', 'Count matches'); }
 };
 $('run').onclick = async () => {
-  if (!previewToken) return;
-  const approved = previewToken; $('run').disabled = true;
+  if (!previewToken || exportBusy || !outputReady || savingRoot) return;
+  const approved = previewToken; previewToken = ''; $('run').disabled = true; text('run', 'Starting…');
   try {
     await api('/api/start', {token: approved}); invalidate(); text('queryStatus', 'Export started. Follow progress in Results.');
     selectTab('jobs'); refreshJobs();
   } catch (err) { invalidate(); text('queryStatus', `${err.message} Count again to confirm.`); }
+  finally { text('run', 'Start export'); }
 };
 $('source').onchange = syncSource;
 $('postFilter').onsubmit = async e => {
