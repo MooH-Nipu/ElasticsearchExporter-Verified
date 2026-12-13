@@ -85,7 +85,7 @@ async function loadFields(preserve = true) {
   const index = selectedIndex();
   if (!index) return;
   const previous = preserve ? $('timestamp').value || defaultTimestamp : defaultTimestamp;
-  resetFields(); const seq = fieldRequest;
+  resetFields(preserve); const seq = fieldRequest;
   $('dictionary').open = true; text('fieldStatus', 'Loading searchable fields…');
   try {
     const fields = await api('/api/fields?' + new URLSearchParams({index}));
@@ -100,9 +100,10 @@ async function loadFields(preserve = true) {
     syncTime(); showFields(); invalidate();
   } catch (e) { if (seq === fieldRequest) { text('fieldStatus', e.message); syncTime(); } }
 }
-function resetFields() {
+function resetFields(preserve = false) {
   fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
-  $('timestamp').replaceChildren(new Option('Choose an index to load date fields', '')); $('timestamp').disabled = true;
+  if (!preserve) $('timestamp').replaceChildren(new Option('Choose an index to load date fields', ''));
+  $('timestamp').disabled = true;
   text('fieldStatus', 'Choose an index to load its fields automatically.');
 }
 function indexChanged(preserve = false) {
