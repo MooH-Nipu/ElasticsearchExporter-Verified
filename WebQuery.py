@@ -4,6 +4,15 @@ import re
 from datetime import datetime
 
 import ElasticExporterCLI as cli
+from WebFiles import (
+    InputError,
+    concrete_indices,
+    filename,
+    index_name,
+    lines,
+    number_of,
+    short,
+)
 
 # ponytail: support field values and boolean groups only; extend grammar/tests before advertising KQL.
 TOKEN = re.compile(r'\s+|"(?:[^"\\\x00-\x1f]|\\["\\])*"|[():]|[^\s():"\\\x00-\x1f]+')
@@ -244,3 +253,65 @@ def apply_exclusive_end(settings, exclusive, start, end):
             if "range" in c and settings["timestamp"] in c["range"]
         )
         bounds["lt"] = bounds.pop("lte")
+
+
+def prepare_export(settings, client, data):
+    index = index_name(data.get("index"))
+    slug = (
+        re.sub(r"[^\w.-]", "-", index.replace("*", "all").replace("?", "one")).strip(
+            ". "
+        )[:90]
+        or "index"
+    )
+    name = filename(data.get("name") or settings.get("output_name") or slug)
+    if name.lower() == "all":
+        name = "all-documents"  # all.checksums is the aggregate manifest, not a group file.
+    folder = filename(data["folder"]) if data.get("folder") else "exports"
+    fmt = data.get("format") or settings["output_format"]
+    if fmt not in ("csv", "json") or type(data.get("split", False)) is not bool:
+        raise InputError("Invalid format or index mode.")
+    s = dict(
+        settings,
+        es=client,
+        index_name=index,
+        query_filter={"bool": {"filter": [{"match_all": {}}]}},
+        output_name=name,
+        FileNameOther=name,
+        NoGroup=False,
+        debug=False,
+        **{"export-csv": fmt == "csv"},
+    )
+    start, end = (short(data.get(k, ""), 64) or None for k in ("start", "end"))
+    opts = {
+        "--filter": lines(data.get("include", [])),
+        "--exclude-filter": lines(data.get("exclude", [])),
+        "--filter-logic": short(data.get("logic", "and"), 8),
+        "--start": start,
+        "--end": end,
+        "--fields": short(data["fields"], 8192)
+        if data.get("fields") is not None
+        else None,
+    }
+    try:
+        apply_advanced(s, data.get("advanced", {}))
+        apply_expression(s, short(data.get("query", ""), 8192), start, end)
+        cli.apply_cli_query_options(s, opts, interactive=False)
+        apply_exclusive_end(s, data.get("end_exclusive", False), start, end)
+        cli.apply_cli_output_options(s, opts)
+        exact = data.get("exact_source", False)
+        if type(exact) is not bool:
+            raise InputError("Invalid exact-source setting.")
+        if exact:
+            pairs = cli.parse_filter_specs(opts["--filter"])
+            if len(pairs) != 1 or any(c in pairs[0][1] for c in "*?"):
+                raise InputError(
+                    "Exact source checking requires one include filter without wildcards."
+                )
+            s["output_filter_field"], s["output_filter_value"] = pairs[0]
+    except (ValueError, OverflowError) as exc:
+        raise InputError(str(exc)) from exc
+    targets = concrete_indices(client, index) if data.get("split") else [index]
+    if not targets:
+        raise InputError("No matching index.")
+    counts = {n: number_of(client, n, s["query_filter"]) for n in targets}
+    return s, folder, counts

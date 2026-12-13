@@ -1,36 +1,28 @@
 """Local web jobs. Query construction, paging, conversion and file filtering use the CLI libraries."""
 
-import hashlib
-import json
 import logging
 import os
-import re
 import secrets
-import tempfile
 import threading
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
-from typing import Any
 from urllib.parse import urlsplit
 
-import ElasticExporterCLI as cli
 import ElasticExporterSettings as config
-import FilterExport
 from WebFiles import (
     InputError,
-    concrete_indices,
-    filename,
+    export_directory,
+    filter_output,
     finish_export,
-    index_name,
     inside,
-    lines,
     number_of,
     output_lock,
-    save_upload,
     short,
 )
-from WebQuery import apply_advanced, apply_exclusive_end, apply_expression
+from WebFiles import filename as filename
+from WebFiles import index_name as index_name
+from WebQuery import prepare_export
 
 
 class PauseExport(Exception):
@@ -201,68 +193,7 @@ class Jobs:
         return {k: self.settings[k] for k in keys.split()}
 
     def preview(self, data):
-        index = index_name(data.get("index"))
-        slug = (
-            re.sub(
-                r"[^\w.-]", "-", index.replace("*", "all").replace("?", "one")
-            ).strip(". ")[:90]
-            or "index"
-        )
-        name = filename(data.get("name") or self.settings.get("output_name") or slug)
-        if name.lower() == "all":
-            name = "all-documents"  # all.checksums is the aggregate manifest, not a group file.
-        folder = filename(data["folder"]) if data.get("folder") else "exports"
-        fmt = data.get("format") or self.settings["output_format"]
-        if fmt not in ("csv", "json") or type(data.get("split", False)) is not bool:
-            raise InputError("Invalid format or index mode.")
-        s: dict[str, Any] = dict(
-            self.settings,
-            es=self.es(),
-            index_name=index,
-            query_filter={"bool": {"filter": [{"match_all": {}}]}},
-            output_name=name,
-            FileNameOther=name,
-            NoGroup=False,
-            debug=False,
-            **{"export-csv": fmt == "csv"},
-        )
-
-        start, end = (short(data.get(k, ""), 64) or None for k in ("start", "end"))
-        opts = {
-            "--filter": lines(data.get("include", [])),
-            "--exclude-filter": lines(data.get("exclude", [])),
-            "--filter-logic": short(data.get("logic", "and"), 8),
-            "--start": start,
-            "--end": end,
-            "--fields": short(data["fields"], 8192)
-            if data.get("fields") is not None
-            else None,
-        }
-        try:
-            apply_advanced(s, data.get("advanced", {}))
-            apply_expression(s, short(data.get("query", ""), 8192), start, end)
-            cli.apply_cli_query_options(s, opts, interactive=False)
-            apply_exclusive_end(s, data.get("end_exclusive", False), start, end)
-            cli.apply_cli_output_options(s, opts)
-            exact = data.get("exact_source", False)
-            if type(exact) is not bool:
-                raise InputError("Invalid exact-source setting.")
-            if exact:
-                pairs = cli.parse_filter_specs(opts["--filter"])
-                if len(pairs) != 1 or any(c in pairs[0][1] for c in "*?"):
-                    raise InputError(
-                        "Exact source checking requires one include filter without wildcards."
-                    )
-                s["output_filter_field"], s["output_filter_value"] = pairs[0]
-        except (ValueError, OverflowError) as exc:
-            raise InputError(str(exc)) from exc
-        if data.get("split"):
-            targets = concrete_indices(s["es"], index)
-        else:
-            targets = [index]
-        if not targets:
-            raise InputError("No matching index.")
-        counts = {n: number_of(s["es"], n, s["query_filter"]) for n in targets}
+        s, folder, counts = prepare_export(self.settings, self.es(), data)
         token = secrets.token_urlsafe(18)
         with self.lock:
             now = monotonic()
@@ -276,7 +207,7 @@ class Jobs:
             total=sum(counts.values()),
             query=s["query_filter"],
             warning=s.get("field_warning"),
-            name=name,
+            name=s["output_name"],
         )
 
     def _job(self, label):
@@ -305,14 +236,19 @@ class Jobs:
             _, s, folder, counts = preview
             if self.session is None or s["es"] is not self.session["client"]:
                 raise InputError("Cluster changed. Count matches again.")
-            if any(ctx[1] == folder and ctx[0]["output_name"] == s["output_name"] for ctx in self.pending.values()):
-                raise InputError("Another job owns this output. Resume it or use another name.")
-            if len(self.pending) >= 39 or not self.active.acquire(False):
-                raise InputError("Another job is running or too many jobs are paused.")
+            if self.pending or not self.active.acquire(False):
+                raise InputError(
+                    "Another export is running or paused. Resume it first."
+                )
             self.previews.pop(token)
             ident = self._job(s["output_name"])
             supported = bool(s["TimeSeries"] and s.get("resume", True))
-            self.jobs[ident].update(pause_supported=supported, pause_reason="" if supported else "Pause requires TimeSeries and resume checkpoints.")
+            self.jobs[ident].update(
+                pause_supported=supported,
+                pause_reason=""
+                if supported
+                else "Pause requires TimeSeries and resume checkpoints.",
+            )
             self.pending[ident] = (s, folder, counts, threading.Event(), self.session)
             self._launch(ident)
             return ident
@@ -328,10 +264,18 @@ class Jobs:
 
     def control(self, ident, action):
         with self.lock:
-            if not isinstance(ident, str) or ident not in self.jobs or action not in ("pause", "resume"):
+            if (
+                not isinstance(ident, str)
+                or ident not in self.jobs
+                or action not in ("pause", "resume")
+            ):
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
-            if ident not in self.pending or job["state"] not in ("running", "pausing", "paused"):
+            if ident not in self.pending or job["state"] not in (
+                "running",
+                "pausing",
+                "paused",
+            ):
                 raise InputError("This job has finished.")
             if not job["pause_supported"]:
                 raise InputError(job["pause_reason"])
@@ -345,8 +289,21 @@ class Jobs:
                 if not self.active.acquire(False):
                     raise InputError("Another job is running.")
                 try:
-                    if self.session is not session or any(number_of(base["es"], n, base["query_filter"]) != c for n, c in counts.items()):
-                        raise InputError("Cluster or match count changed. Cannot resume.")
+                    if self.session is not session or any(
+                        number_of(base["es"], n, base["query_filter"]) != c
+                        for n, c in counts.items()
+                    ):
+                        self.pending.pop(ident)
+                        for row in job["rows"]:
+                            if row["state"] == "paused":
+                                row["state"] = "failed"
+                        job.update(
+                            state="failed",
+                            progress="Match count changed. Partial files kept; count the same query again to recover.",
+                        )
+                        raise InputError(
+                            "Cluster or match count changed. Partial files kept; count again."
+                        )
                 except BaseException:
                     self.active.release()
                     raise
@@ -368,7 +325,14 @@ class Jobs:
                 with self.lock:
                     rows = job["rows"]
                     if len(rows) <= position:
-                        rows.append(dict(index=index, matched=matched, exported=0, state="pending"))
+                        rows.append(
+                            dict(
+                                index=index,
+                                matched=matched,
+                                exported=0,
+                                state="pending",
+                            )
+                        )
                     row = rows[position]
                     if row["state"] not in ("paused", "pending"):
                         continue
@@ -376,38 +340,25 @@ class Jobs:
                     check_pause()
                     job["progress"] = "Checking " + index
 
-                # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
-                signature = [
-                    active.get("url", ""),
-                    active.get("username", ""),
-                    index,
-                    base["query_filter"],
-                    base["export_fields"],
-                    base.get("output_filter_field"),
-                    base.get("output_filter_value"),
-                    base["timestamp"],
-                    base["export_utc_offset"],
-                    base["TimeSeries"],
-                    base["export-csv"],
-                ]
-                fingerprint = hashlib.sha256(
-                    json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()
-                ).hexdigest()[:20]
-                name = base["output_name"]
-                directory = inside(self.root, "web", folder, name, fingerprint)
-                directory.mkdir(parents=True, exist_ok=True)
+                directory = export_directory(self.root, folder, active, index, base)
 
                 def progress(done, total, line):
                     with self.lock:
                         row["exported"] = done
                         job["progress"] = line
+                    # The existing engine calls progress only after writing its page/checkpoint.
+                    checkpoint = directory / (
+                        base["FileNameOther"] + ".ndjson.checkpoint"
+                    )
+                    if job["pause_supported"] and checkpoint.is_file():
+                        check_pause(base["page_delay"] if done < total else 0)
 
                 s = dict(
                     base,
                     index_name=index,
                     fullpath=str(directory),
                     on_progress=progress,
-                    check_pause=check_pause if job["pause_supported"] else None,
+                    page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
                 with output_lock(directory):
                     exported, state, artifacts = finish_export(s, directory, matched)
@@ -458,41 +409,15 @@ class Jobs:
         return path
 
     def filter(self, stream, length, data, existing=None):
-        field = short(data.get("field", "agent.name"), 255)
-        values = FilterExport.patterns([short(data.get("values", ""), 4096)])
-        if not field:
-            raise InputError("Enter a field to filter.")
         source = self.artifact(existing) if existing else None
-        suffix = (
-            source.suffix
-            if source
-            else Path(short(data.get("file", ""), 255)).suffix.lower()
-        )
-        if suffix not in (".csv", ".ndjson", ".jsonl", ".json"):
-            raise InputError("Choose a CSV or newline-delimited JSON file.")
-        output_name = filename(data.get("name") or "filtered")
         if not self.active.acquire(False):
             raise InputError("Another job is running.")
         try:
-            parent = inside(self.root, "web", "filtered-files")
-            parent.mkdir(parents=True, exist_ok=True)
-            folder = Path(tempfile.mkdtemp(dir=parent))
-            output = folder / (output_name + suffix)
-            # Temporary upload never replaces a source or becomes a downloadable artifact.
-            with tempfile.TemporaryDirectory(dir=folder) as td:
-                if source is None:
-                    source = Path(td) / ("input" + suffix)
-                    save_upload(source, stream, length)
-                try:
-                    scanned, kept = FilterExport.filter_file(
-                        source, output, field, values
-                    )
-                except (ValueError, KeyError, AttributeError, TypeError) as exc:
-                    raise InputError(
-                        "Check file encoding, field name and record format."
-                    ) from exc
+            output, scanned, kept = filter_output(
+                self.root, source, stream, length, data
+            )
             with self.lock:
-                ident = self._job(output_name)
+                ident = self._job(output.stem)
                 self.jobs[ident].update(
                     state="complete", progress=f"Scanned {scanned:,} · kept {kept:,}"
                 )

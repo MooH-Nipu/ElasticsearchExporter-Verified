@@ -197,13 +197,14 @@ class WebTests(unittest.TestCase):
         self.assertEqual(json.loads(raw.with_suffix('.ndjson.checkpoint').read_text())['lines'], 1)
         self.assertFalse(list(raw.parent.glob('*.checksums')) + list(raw.parent.glob('*.csv')))
         self.assertEqual(self.es.close_point_in_time.call_args.kwargs['body'], {'id': 'partial'})
+        fresh_token = self.jobs.preview(dict(index='logs-*', name='different-output'))['token']
+        with self.assertRaisesRegex(InputError, 'paused'):
+            self.jobs.start(fresh_token)
         for fn in (lambda: self.jobs.start(preview['token']), self.jobs.disconnect,
                    lambda: self.jobs.connect({'url': 'http://localhost:9200'})):
             with self.assertRaises(InputError):
                 fn()
         with self.jobs.active, self.assertRaisesRegex(InputError, 'running'):
-            self.jobs.control(ident, 'resume')
-        with patch.object(self.es, 'count', return_value={'count': 9}), self.assertRaisesRegex(InputError, 'count changed'):
             self.jobs.control(ident, 'resume')
         self.assertEqual(self.jobs.control(ident, 'resume')['state'], 'running')
         done = settled()
@@ -218,6 +219,32 @@ class WebTests(unittest.TestCase):
         for job, action in ((ident, 'pause'), (ident, 'resume'), ([], 'pause'), ('unknown', 'pause'), (ident, {})):
             with self.assertRaises(InputError):
                 self.jobs.control(job, action)
+
+    def test_pause_at_final_page_then_count_drift_does_not_strand_session(self):
+        preview = self.jobs.preview({'index': 'logs-*', 'name': 'final-page'})
+        with patch('threading.Thread.start'):
+            ident = self.jobs.start(preview['token'])
+        original = self.es.search.return_value
+        def page(**kwargs):
+            self.jobs.control(ident, 'pause')
+            return original
+        self.es.search.side_effect = page
+        self.jobs._export(ident)
+        paused = self.jobs.history()[0]
+        self.assertEqual(paused['state'], 'paused')
+        self.assertEqual(paused['rows'][0]['exported'], 1)
+        raw, = self.root.rglob('*.ndjson')
+        before = raw.read_bytes()
+        self.assertFalse(list(self.root.rglob('*.checksums')))
+        self.assertTrue(raw.with_suffix('.ndjson.checkpoint').is_file())
+        self.es.count.return_value = {'count': 2}
+        with self.assertRaisesRegex(InputError, 'count changed'):
+            self.jobs.control(ident, 'resume')
+        self.assertEqual(self.jobs.history()[0]['state'], 'failed')
+        self.assertFalse(self.jobs.active.locked())
+        self.assertNotIn(ident, self.jobs.pending)
+        self.assertEqual(raw.read_bytes(), before)
+        self.jobs.disconnect()
 
     def test_unsupported_pause(self):
         for temporal, resume in ((False, True), (True, False)):
