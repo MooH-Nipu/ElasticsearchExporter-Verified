@@ -2,22 +2,6 @@
 
 Export Elasticsearch documents to NDJSON or CSV from a local browser or from the existing CLI. Both use the same query builder, PIT pagination and output engine.
 
-## Features
-
-- Local browser workspace: connection form, index and field discovery, query builder, count preview, progress, and downloads
-- Three-tab dark workspace (Export, Results, Filter a file) that stays usable at 390 px
-- Elasticsearch index discovery with grouped wildcard choices such as `hids-*`
-- Interactive WIB (`UTC+7`) time range converted to UTC for Elasticsearch
-- Command-line date, output-name, document-filter, and source-field selection
-- Optional Elasticsearch-side exact field filtering through `_field_caps`
-- PIT + `search_after` pagination with configurable page size, timeout, and delay
-- Per-page checkpointing so an interrupted export resumes instead of restarting
-- One-line progress bar with percentage, count, throughput, and a windowed ETA
-- NDJSON or flattened CSV output
-- Exported timestamp conversion to a configured UTC offset
-- Per-file SHA-1 checksum metadata for NDJSON and final count verification
-- Standalone streaming filter for existing CSV and NDJSON exports
-
 ## Requirements
 
 - Python 3.9+
@@ -57,28 +41,7 @@ cp .env.example .env
 
 Both interfaces read the same `.env`. The CLI needs one; the web UI does not, because its first screen asks for the cluster URL and credentials. A `.env` is still the fastest way in when it is already filled.
 
-Copy `.env.example` to `.env`, then edit it:
-
-```dotenv
-ELASTICSEARCH_URL=https://192.168.31.1:9200
-ELASTICSEARCH_USERNAME=elastic
-ELASTICSEARCH_PASSWORD=change-me
-ELASTICSEARCH_INDEX=
-PROMPT_FIELD_FILTER=false
-BACKUP_FOLDER=exported
-OUTPUT_FORMAT=json
-OUTPUT_NAME=
-PROMPT_TIME_RANGE=true
-LOCAL_UTC_OFFSET=7
-EXPORT_UTC_OFFSET=7
-PAGE_SIZE=2000
-REQUEST_TIMEOUT=120
-PAGE_DELAY=0.05
-RESUME=true
-PIT_KEEPALIVE=5m
-```
-
-`.env` is ignored by Git. Never commit real credentials.
+For CLI setup, copy `.env.example` to `.env` and fill its connection values. Git ignores `.env`; never commit real credentials. Other settings and defaults:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -143,7 +106,15 @@ python ElasticExporterWeb.py --host 0.0.0.0
 
 It prints a link containing a one-time `?key=...`. Opening that link sets an HttpOnly, `SameSite=Strict` cookie and redirects to the clean URL, so the key does not stay in the address bar or history. In LAN mode, requests without that cookie get `403`, write requests additionally need the `X-Export-Token` header plus a matching `Origin`, and accepted `Host` headers are limited to loopback and private IP ranges. This is plain HTTP for testing from another desk on your own network — not a deployment, because the password crosses the network unencrypted.
 
-**Security posture.** The server binds `127.0.0.1` unless `--host` says otherwise, rejects foreign `Host` and `Origin` headers, and serves `web/` from disk, so protect the folder like any local credential store. It never sends the password or server-side file paths to the browser. Exports are written under `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/`, so a new query never reuses another query's checkpoint.
+**Large exports: save on disk first.** Set **Destination folder on exporter machine** to an existing writable absolute folder (for example `D:\elastic-exports` on Windows), then press **Save folder**. The path is on the machine running `ElasticExporterWeb.py`, which is not necessarily the machine running your browser. The exporter writes there directly; if that is your PC, no download is needed. Count shows the planned directories and free space without writing an export. Results shows exact paths, **Copy path**, sizes and optional download links. A draft folder edit is not applied until you save it.
+
+Only this non-secret folder preference is stored in `web-settings.json` beside the web server. A saved folder that disappears blocks new exports and file filtering until you select a valid destination; the app does not silently switch disks. Folder changes are blocked during running or paused jobs, invalidate old counts, and do not break downloads of earlier results. Default location remains `BACKUP_FOLDER/web/<folder>/<name>/<query fingerprint>/` until you save an override.
+
+At durable page boundaries the exporter estimates remaining disk space from actual written records and checks available space again before CSV conversion. These are estimates, not a promise that arbitrary records fit: document sizes and CSV expansion vary, and another process can consume disk space. NDJSON avoids CSV conversion's extra working space. Low-space failures retain partial data and any resumable checkpoint; after correcting the problem, count/start the same query, output options and destination to recover.
+
+**Save to this device** copies a completed file into a browser-selected folder using streaming writes and HTTP byte ranges. It does not load the whole file into memory. Network interruptions retry from acknowledged bytes within the current tab; close or reload the tab and a new copy is required. Files use unique names, existing-name collisions are rejected, and success appears only after the browser closes its writable stream. Browsers may stage a temporary file, so the destination still needs working disk space. Exporter-side originals remain available if copying fails. This option requires the native directory-picker API in a supported browser and a secure context (HTTPS or loopback/localhost); plain-HTTP LAN pages use the regular download link instead. This app does not set up HTTPS for you.
+
+**Security posture.** The server binds `127.0.0.1` unless `--host` says otherwise, rejects foreign `Host` and `Origin` headers, and serves only registered files and fixed web assets. Keep the export directory private. Passwords are never returned to the browser; output paths are intentionally shown to the authenticated single operator. All generated output stays under the selected root with path/symlink/hard-link checks. A new query uses a different fingerprint rather than another query's checkpoint.
 
 ### `Cannot use <host>: unreachable from this machine`
 
@@ -192,16 +163,7 @@ Only `y` or `yes` starts export. Blank input or any other answer cancels before 
 
 ### CLI overrides
 
-```powershell
-python .\ElasticExporterCLI.py `
-  --index="another-index" `
-  --backup-folder="another-export" `
-  --start="2026-07-01 00:00:00" `
-  --end="2026-07-01 23:59:59" `
-  --output-name="incident-july"
-```
-
-Available options:
+Flags override the matching configuration values:
 
 ```text
 --index=<indexname>             Override ELASTICSEARCH_INDEX
@@ -232,7 +194,7 @@ python .\ElasticExporterCLI.py `
   --export-csv
 ```
 
-`--start` and `--end` use the configured local UTC offset. If neither is supplied, the existing date prompt is controlled by `PROMPT_TIME_RANGE`. `--output-name` takes precedence over `OUTPUT_NAME`; if both are empty, the existing output-name prompt is used.
+Dates without an offset use `LOCAL_UTC_OFFSET` (WIB by default); explicit offsets stay explicit. Omit both date flags to use the `PROMPT_TIME_RANGE` setting. For the filename, `--output-name` wins over `OUTPUT_NAME`. With neither set, the CLI asks for a name.
 
 `--filter` selects documents. Repeat it for multiple field/value pairs and use `--filter-logic=or` when any pair may match. `--exclude-filter` removes documents matching any supplied exclusion clause. Values containing `*` or `?` use an Elasticsearch wildcard query; other values use an exact keyword term when available and otherwise `match_phrase`. When command filters are supplied, the interactive `PROMPT_FIELD_FILTER` prompt is skipped.
 
@@ -289,7 +251,7 @@ exported/
         └── waf-sultra-policy.ndjson.checkpoint   # resume anchor
 ```
 
-`OUTPUT_FORMAT=csv` creates `incident-july.csv` and removes the temporary NDJSON after successful conversion. Nested objects become dotted CSV columns. Lists are stored as JSON text. Current checksum metadata describes the temporary NDJSON, not the resulting CSV.
+`OUTPUT_FORMAT=csv` creates `incident-july.csv` and removes the temporary NDJSON after successful conversion. Nested objects become dotted CSV columns. Lists are stored as JSON text. CLI checksum metadata describes the temporary NDJSON, not the resulting CSV; the web app instead checksums the final downloadable file.
 
 Existing `all.checksums` marks a completed run and causes that output directory to be skipped. Use a different `OUTPUT_NAME` for a distinct query or remove the old output directory deliberately before rerunning it.
 
@@ -297,9 +259,9 @@ Existing `all.checksums` marks a completed run and causes that output directory 
 
 ## Resume a failed export
 
-An interrupted export keeps what it already wrote, so you never restart from zero.
+Timestamp-based exports can resume from a saved checkpoint. This requires `RESUME=true` and `TIME_SERIES=true`; without a usable checkpoint, that group must restart.
 
-While a group is exporting, a `<group>.ndjson.checkpoint` file is written after every page. If the run dies, the file and the checkpoint stay on disk. Run the **same command** again and it continues:
+Each completed page updates `<group>.ndjson.checkpoint`. After an interruption, leave the partial NDJSON and checkpoint together, then rerun the same command:
 
 ```text
 Exporting : waf-sultra-policy for index aria-waf-*
@@ -341,7 +303,7 @@ When no command-line `--filter` is supplied, the CLI can discover searchable fie
 - `term` for a `.keyword` field
 - `match_phrase` when no keyword field exists
 
-It also checks each returned `_source` against the selected exact value before writing. Field prompting stays disabled by default because `_field_caps` behavior varies across Elasticsearch client/server versions.
+The selected value is checked against each returned `_source` before writing, too. Field prompting is off by default: some client/server combinations reject `_field_caps`, so enable it only after checking discovery against your cluster.
 
 For the more compatible option, export first and use `FilterExport.py`.
 
@@ -434,7 +396,15 @@ web/app.js                 Browser logic: API calls, query builder, job polling,
 web/app.css                Dark theme, responsive layout, focus and status styles
 ElasticExporterCLI.py      Interactive CLI and query construction
 ElasticExporterSettings.py  .env loading, TLS, and client settings
-ElasticExporter.py          PIT export, progress, output, checksum, and CSV logic
+ElasticExporter.py          Public export entry points and CLI orchestration
+ExportSearch.py             PIT paging, timestamp/ID recovery and progress
+ExportArtifacts.py          Checkpoints, checksums and CSV conversion
+ExportSource.py             Projection and timestamp conversion
+ExportLog.py                Console status and cleanup warnings
+WebFiles.py                 Output paths, artifact publication and offline filtering
+WebStorage.py               Folder preference, file identity and disk-space estimates
+WebQuery.py                 Bounded query syntax and export-option validation
+web/transfer.js             Browser streaming and byte-range recovery
 FilterExport.py             Streaming post-export filter
 test_exporter.py            Exporter and configuration tests
 test_filter_export.py       Post-filter tests

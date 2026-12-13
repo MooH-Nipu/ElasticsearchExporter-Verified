@@ -1,0 +1,152 @@
+"""Local output selection and sampled disk headroom (no credentials)."""
+
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+from WebFiles import InputError, inside
+
+RECOVERY = "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
+
+
+def validate_root(value):
+    if not isinstance(value, str) or not value or len(value) > 4096 or "\0" in value:
+        raise InputError("Invalid output folder.")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise InputError("Choose an absolute folder without parent traversal.")
+    path = path.resolve(strict=True)
+    if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+        raise InputError("Output folder is not a writable directory.")
+    return path
+
+
+def persist_root(sidecar, root):
+    file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=sidecar.parent, delete=False
+    )
+    stage = Path(file.name)
+    try:
+        with file:
+            json.dump({"output_root": str(root)}, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(stage, sidecar)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def load_root(settings):
+    default = Path(settings["backup_folder"]).resolve()
+    sidecar = Path(
+        settings.get("web_settings_path", Path(__file__).with_name("web-settings.json"))
+    )
+    try:
+        with sidecar.open(encoding="utf-8") as file:
+            value = json.load(file)["output_root"]
+        root = validate_root(value)
+        if str(root) != value:
+            raise InputError("Saved output folder changed.")
+        return root, sidecar, ""
+    except FileNotFoundError:
+        if not os.path.lexists(sidecar):
+            return default, sidecar, ""
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+        pass
+    return (
+        default,
+        sidecar,
+        "Cannot use saved output settings. Choose a writable output folder.",
+    )
+
+
+def select_root(value, sidecar):
+    try:
+        root = validate_root(value)
+        with tempfile.NamedTemporaryFile(dir=root) as probe:
+            probe.write(b"x")
+            probe.flush()
+        shutil.disk_usage(root)
+        persist_root(sidecar, root)
+    except (OSError, RuntimeError) as exc:
+        raise InputError(
+            "Cannot access output folder or save output settings."
+        ) from exc
+    return root
+
+
+def storage_state(root, warning):
+    free = None
+    if not warning:
+        try:
+            if validate_root(str(root)) != root:
+                raise InputError("Output folder changed.")
+            free = shutil.disk_usage(root).free
+        except (OSError, RuntimeError, ValueError):
+            warning = "Output folder unavailable. Choose a writable output folder."
+    return dict(
+        output_root=str(root),
+        output_free_bytes=free,
+        output_warning=warning,
+        output_ready=not warning,
+    )
+
+
+def identity(info):
+    # ponytail: stat validator assumes trusted local writers; use content-digest ETags for hostile filesystems.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def checked_artifact(record, opened=None):
+    if record:
+        root, path, expected = record
+        try:
+            info = path.stat()
+            if (
+                inside(root, *path.relative_to(root).parts) == path
+                and path.is_file()
+                and info.st_nlink == 1
+                and identity(info) == expected
+                and (
+                    opened is None
+                    or opened.st_nlink == 1
+                    and identity(opened) == expected
+                )
+            ):
+                return path
+        except OSError as exc:
+            raise InputError("File not available.") from exc
+    raise InputError("File not available.")
+
+
+def check_space(directory, remaining):
+    if shutil.disk_usage(directory).free <= remaining:
+        raise InputError(RECOVERY)
+
+
+def page_monitor(directory, base, matched, on_page):
+    raw = directory / (base["FileNameOther"] + ".ndjson")
+    estimate = None
+
+    def progress(done, total, line):
+        nonlocal estimate
+        written = raw.stat().st_size if raw.exists() else 0
+        if estimate is None and done:
+            estimate = (written * matched + done - 1) // done
+        projected = max(estimate or 0, written)
+        check_space(
+            directory,
+            projected - written + (2 * projected if base["export-csv"] else 0),
+        )
+        if estimate is not None:
+            line += f" · NDJSON estimate: {estimate:,} bytes (not guaranteed)"
+        on_page(
+            done,
+            line,
+            raw.with_suffix(".ndjson.checkpoint"),
+            base["page_delay"] if done < total else 0,
+        )
+
+    return progress

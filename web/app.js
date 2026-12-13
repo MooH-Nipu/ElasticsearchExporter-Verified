@@ -222,7 +222,7 @@ function artifactControl(job, f) {
     catch (e) { status.textContent = `Not saved: ${e.message}. Source remains on exporter.`; }
     finally { button.disabled = false; }
   };
-  row.append(button, status); artifactControls.set(f.id, row); return row;
+  row.className = 'deviceCopy'; row.append(button, status); artifactControls.set(f.id, row); return row;
 }
 function jobCard(job) {
   const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;

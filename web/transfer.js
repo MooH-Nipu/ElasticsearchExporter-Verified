@@ -24,38 +24,44 @@ async function copyArtifact(file, jobId, progress) {
   const handle = await directory.getFileHandle(name, {create: true});
   const writer = await handle.createWritable({keepExistingData: false, mode: 'exclusive'});
   // ponytail: acknowledged offsets live in this tab; durable resume needs a persisted checkpoint.
-  let offset = 0;
+  const state = {url, options, tag, size, writer, progress, offset: 0, network: false};
   try {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      let response, reader, networkFailure = false;
-      try {
-        const headers = offset ? {Range: `bytes=${offset}-`, 'If-Range': tag} : {};
-        try { response = await fetch(url, {...options, headers}); } catch (e) { networkFailure = true; throw e; }
-        if (response.status !== (offset ? 206 : 200) || response.headers.get('ETag') !== tag ||
-            response.headers.get('Content-Length') !== String(size - offset) ||
-            (offset && response.headers.get('Content-Range') !== `bytes ${offset}-${size - 1}/${size}`)) throw Error('Source changed or invalid download range.');
-        if (!response.body && !size) break;
-        reader = response.body.getReader();
-        for (;;) {
-          let chunk;
-          try { chunk = await reader.read(); } catch (e) { networkFailure = true; throw e; }
-          if (chunk.done) break;
-          if (chunk.value.byteLength > size - offset) throw Error('Download exceeded advertised size.');
-          await writer.write(chunk.value); offset += chunk.value.byteLength; progress(offset);
-        }
-        if (offset !== size) { networkFailure = true; throw Error('Download ended before advertised size.'); }
-        break;
-      } catch (e) {
-        try { if (reader) await reader.cancel(); else await response?.body?.cancel(); }
-        catch (cleanup) { if (cleanup !== e) throw Error(`${e.message}; cancelling download failed: ${cleanup.message}`, {cause: e}); }
-        if (!networkFailure || attempt === 3 || offset === size) throw e;
-      } finally { reader?.releaseLock(); }
-    }
+    for (let attempt = 1; attempt <= 3; attempt++) if (await copyRange(state, attempt)) break;
     await writer.close(); return name;
   } catch (e) {
     try { await writer.abort(); } catch (cleanup) { throw Error(`${e.message}; aborting write failed: ${cleanup.message}`, {cause: e}); }
     throw e;
   }
+}
+async function copyRange(state, attempt) {
+  const offset = state.offset;
+  const headers = offset ? {Range: `bytes=${offset}-`, 'If-Range': state.tag} : {};
+  let response, reader;
+  try {
+    state.network = true;
+    response = await fetch(state.url, {...state.options, headers});
+    state.network = false;
+    if (response.status !== (offset ? 206 : 200) || response.headers.get('ETag') !== state.tag ||
+        response.headers.get('Content-Length') !== String(state.size - offset) ||
+        (offset && response.headers.get('Content-Range') !== `bytes ${offset}-${state.size - 1}/${state.size}`)) throw Error('Source changed or invalid download range.');
+    if (!response.body && !state.size) return true;
+    reader = response.body.getReader();
+    for (;;) {
+      state.network = true;
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      state.network = false;
+      if (chunk.value.byteLength > state.size - state.offset) throw Error('Download exceeded advertised size.');
+      await state.writer.write(chunk.value); state.offset += chunk.value.byteLength; state.progress(state.offset);
+    }
+    if (state.offset !== state.size) { state.network = true; throw Error('Download ended before advertised size.'); }
+    return true;
+  } catch (e) {
+    try { await (reader ?? response?.body)?.cancel(); }
+    catch (cleanup) { if (cleanup !== e) throw Error(`${e.message}; cancelling download failed: ${cleanup.message}`, {cause: e}); }
+    if (!state.network || attempt === 3 || state.offset === state.size) throw e;
+    return false;
+  } finally { reader?.releaseLock(); }
 }
 globalThis.ExporterTransfer = {canSaveArtifact, saveArtifact};
 }
