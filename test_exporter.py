@@ -460,8 +460,13 @@ class QueryConfigTests(unittest.TestCase):
 
     def test_index_choices_do_not_narrow_a_wildcard_over_singleton(self):
         self.assertEqual(ElasticExporterCLI.index_choices(['logs-1', 'logs-2', 'logs-static']),
-            ['logs-*'])
+            ['logs-1', 'logs-2', 'logs-static'])
         self.assertEqual(ElasticExporterCLI.index_choices(['service-1', 'service-1']), ['service-1'])
+
+    def test_index_choices_do_not_overlap_nested_families(self):
+        indexes = ['logs-1', 'logs-2', 'logs-audit-1', 'logs-audit-2']
+        self.assertEqual(ElasticExporterCLI.index_choices(indexes),
+            ['logs-audit-*', 'logs-1', 'logs-2'])
 
     def test_select_index_returns_selected_group(self):
         es = Mock()

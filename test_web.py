@@ -220,6 +220,30 @@ class WebTests(unittest.TestCase):
             with self.assertRaises(InputError):
                 self.jobs.control(job, action)
 
+    def test_resume_connection_error_does_not_strand_session(self):
+        preview = self.jobs.preview({'index': 'logs-*'})
+        with patch('threading.Thread.start'):
+            ident = self.jobs.start(preview['token'])
+        first_page = self.es.search.return_value
+        def page(**kwargs):
+            self.jobs.control(ident, 'pause')
+            return first_page
+        self.es.search.side_effect = page
+        self.jobs._export(ident)
+        self.assertEqual(self.jobs.history()[0]['state'], 'paused')
+        raw, = self.root.rglob('*.ndjson')
+        before = raw.read_bytes()
+        with patch.object(self.es, 'count', side_effect=ConnectionError('cluster offline')):
+            with self.assertRaisesRegex(InputError, 'Partial files kept'):
+                self.jobs.control(ident, 'resume')
+        self.assertEqual(self.jobs.history()[0]['state'], 'failed')
+        self.assertNotIn(ident, self.jobs.pending)
+        self.assertFalse(self.jobs.active.locked())
+        self.assertEqual(raw.read_bytes(), before)
+        self.assertTrue(raw.with_suffix('.ndjson.checkpoint').is_file())
+        self.assertFalse(list(self.root.rglob('*.checksums')))
+        self.jobs.disconnect()
+
     def test_pause_at_final_page_then_count_drift_does_not_strand_session(self):
         preview = self.jobs.preview({'index': 'logs-*', 'name': 'final-page'})
         with patch('threading.Thread.start'):

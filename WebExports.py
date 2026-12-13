@@ -293,19 +293,17 @@ class Jobs:
                         number_of(base["es"], n, base["query_filter"]) != c
                         for n, c in counts.items()
                     ):
-                        self.pending.pop(ident)
-                        for row in job["rows"]:
-                            if row["state"] == "paused":
-                                row["state"] = "failed"
-                        job.update(
-                            state="failed",
-                            progress="Match count changed. Partial files kept; count the same query again to recover.",
-                        )
-                        raise InputError(
-                            "Cluster or match count changed. Partial files kept; count again."
-                        )
-                except BaseException:
+                        raise InputError("Cluster or match count changed.")
+                except BaseException as exc:
+                    self.pending.pop(ident)
+                    for row in job["rows"]:
+                        if row["state"] == "paused":
+                            row["state"] = "failed"
+                    message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
+                    job.update(state="failed", progress=message)
                     self.active.release()
+                    if isinstance(exc, Exception):
+                        raise InputError(message) from exc
                     raise
                 event.clear()
                 job["state"] = "running"
