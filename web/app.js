@@ -213,12 +213,12 @@ const artifactControls = new Map();
 function artifactControl(job, f) {
   if (artifactControls.has(f.id)) return artifactControls.get(f.id);
   const row = el('div', ''), button = el('button', 'Save to this device'), status = el('span', '');
-  button.type = 'button'; button.disabled = !canSaveArtifact(); button.setAttribute('aria-label', `Save to this device: ${f.name}`);
+  button.type = 'button'; button.disabled = !globalThis.ExporterTransfer.canSaveArtifact(); button.setAttribute('aria-label', `Save to this device: ${f.name}`);
   status.setAttribute('role', 'status'); if (button.disabled) status.textContent = 'Folder saving requires a supported browser on HTTPS or localhost. Use the download link instead.';
   button.onclick = async () => {
     if (button.disabled) return;
     button.disabled = true; status.textContent = 'Choose a folder…';
-    try { const name = await saveArtifact(f, job.id, n => { status.textContent = `${bytes(n)} of ${bytes(f.size)}`; }); status.textContent = `Saved: ${name}`; }
+    try { const name = await globalThis.ExporterTransfer.saveArtifact(f, job.id, n => { status.textContent = `${bytes(n)} of ${bytes(f.size)}`; }); status.textContent = `Saved: ${name}`; }
     catch (e) { status.textContent = `Not saved: ${e.message}. Source remains on exporter.`; }
     finally { button.disabled = false; }
   };
