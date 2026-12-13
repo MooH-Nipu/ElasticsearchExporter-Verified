@@ -191,7 +191,7 @@ function jobCard(job) {
     button.onclick = async () => {
       button.disabled = true;
       try { await api('/api/control', {id: job.id, action: job.state === 'paused' ? 'resume' : 'pause'}); await refreshJobs(); }
-      catch (err) { text('jobStatus', err.message); button.disabled = false; }
+      catch (err) { await refreshJobs(); text('jobStatus', err.message); button.disabled = false; }
     };
     card.append(button, el('p', job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
   }
@@ -218,6 +218,7 @@ async function refreshJobs() {
     const busy = jobs.some(j => ['running', 'pausing'].includes(j.state));
     exportBusy = jobs.some(j => ['running', 'pausing', 'paused'].includes(j.state));
     $('run').disabled = !previewToken || exportBusy;
+    $('disconnect').disabled = exportBusy;
     text('jobStatus', busy ? 'Export in progress…' : exportBusy ? 'Export paused. Resume it below before starting another job.' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
     if (busy) pollTimer = setTimeout(refreshJobs, 650);
   } catch {

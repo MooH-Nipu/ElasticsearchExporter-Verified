@@ -1,13 +1,17 @@
 """Validated file paths, writer locks and verified web export artifacts."""
 
+import hashlib
 import json
 import re
 import sqlite3
+import tempfile
 from contextlib import closing, contextmanager
+from pathlib import Path
 
 from elasticsearch import NotFoundError
 
 import ElasticExporter as engine
+import FilterExport
 
 
 class InputError(ValueError):
@@ -191,3 +195,57 @@ def save_upload(path, stream, length):
                 raise InputError("Truncated upload.")
             file.write(block)
             length -= len(block)
+
+
+def export_directory(root, folder, session, index, base):
+    # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
+    signature = [
+        session.get("url", ""),
+        session.get("username", ""),
+        index,
+        base["query_filter"],
+        base["export_fields"],
+        base.get("output_filter_field"),
+        base.get("output_filter_value"),
+        base["timestamp"],
+        base["export_utc_offset"],
+        base["TimeSeries"],
+        base["export-csv"],
+    ]
+    fingerprint = hashlib.sha256(
+        json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()[:20]
+    directory = inside(root, "web", folder, base["output_name"], fingerprint)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def filter_output(root, source, stream, length, data):
+    field = short(data.get("field", "agent.name"), 255)
+    values = FilterExport.patterns([short(data.get("values", ""), 4096)])
+    if not field:
+        raise InputError("Enter a field to filter.")
+    suffix = (
+        source.suffix
+        if source
+        else Path(short(data.get("file", ""), 255)).suffix.lower()
+    )
+    if suffix not in (".csv", ".ndjson", ".jsonl", ".json"):
+        raise InputError("Choose a CSV or newline-delimited JSON file.")
+    output_name = filename(data.get("name") or "filtered")
+    parent = inside(root, "web", "filtered-files")
+    parent.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=parent))
+    output = folder / (output_name + suffix)
+    # Temporary upload never replaces a source or becomes a downloadable artifact.
+    with tempfile.TemporaryDirectory(dir=folder) as td:
+        if source is None:
+            source = Path(td) / ("input" + suffix)
+            save_upload(source, stream, length)
+        try:
+            scanned, kept = FilterExport.filter_file(source, output, field, values)
+        except (ValueError, KeyError, AttributeError, TypeError) as exc:
+            raise InputError(
+                "Check file encoding, field name and record format."
+            ) from exc
+    return output, scanned, kept
