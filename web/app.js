@@ -181,6 +181,49 @@ function query() {
     name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
     exact_source: $('exactSource').checked, advanced};
 }
+let outputReady = false, savingRoot = false;
+const bytes = n => {
+  if (!Number.isSafeInteger(n) || n < 0) return 'unknown';
+  for (const [unit, scale] of [['TiB', 2**40], ['GiB', 2**30], ['MiB', 2**20], ['KiB', 1024]])
+    if (n >= scale) return `${(n / scale).toFixed(1)} ${unit}`;
+  return `${n} B`;
+};
+function applyRoot(cfg) {
+  outputReady = cfg.output_ready === true; $('outputRoot').value = cfg.output_root;
+  text('rootStatus', `${cfg.output_root} · Free space: ${bytes(cfg.output_free_bytes)}. ${cfg.output_warning || ''}`);
+}
+$('saveRoot').onclick = async () => {
+  if (savingRoot || exportBusy) return;
+  invalidate(); savingRoot = $('saveRoot').disabled = true;
+  try { applyRoot(await api('/api/output-root', {root: $('outputRoot').value})); }
+  catch (e) { outputReady = false; text('rootStatus', e.message); }
+  finally { invalidate(); savingRoot = false; $('saveRoot').disabled = exportBusy; }
+};
+function pathRow(path) {
+  const row = el('div', ''), label = el('code', path), copy = el('button', 'Copy path'), status = el('span', '');
+  row.className = 'artifactPath'; copy.type = 'button'; copy.setAttribute('aria-label', `Copy path: ${path}`); status.setAttribute('role', 'status');
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(path); status.textContent = 'Copied.'; }
+    catch { const range = document.createRange(); range.selectNodeContents(label); const selection = window.getSelection();
+      selection.removeAllRanges(); selection.addRange(range); status.textContent = 'Clipboard unavailable. Copy the selected path manually.'; }
+  };
+  row.append(label, copy, status); return row;
+}
+const artifactControls = new Map();
+function artifactControl(job, f) {
+  if (artifactControls.has(f.id)) return artifactControls.get(f.id);
+  const row = el('div', ''), button = el('button', 'Save to this device'), status = el('span', '');
+  button.type = 'button'; button.disabled = !canSaveArtifact(); button.setAttribute('aria-label', `Save to this device: ${f.name}`);
+  status.setAttribute('role', 'status'); if (button.disabled) status.textContent = 'Folder saving requires a supported browser on HTTPS or localhost. Use the download link instead.';
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true; status.textContent = 'Choose a folder…';
+    try { const name = await saveArtifact(f, job.id, n => { status.textContent = `${bytes(n)} of ${bytes(f.size)}`; }); status.textContent = `Saved: ${name}`; }
+    catch (e) { status.textContent = `Not saved: ${e.message}. Source remains on exporter.`; }
+    finally { button.disabled = false; }
+  };
+  row.append(button, status); artifactControls.set(f.id, row); return row;
+}
 function jobCard(job) {
   const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
   card.append(el('h3', `${job.label} · ${job.state}`));
@@ -196,8 +239,9 @@ function jobCard(job) {
     card.append(button, el('p', job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
   }
   for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
+  for (const path of job.paths || []) card.append(pathRow(path));
   for (const f of job.files) {
-    const a = el('a', `${f.label}: ${f.name}`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a);
+    const a = el('a', `${f.label}: ${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a); if (f.path && !job.paths?.includes(f.path)) card.append(pathRow(f.path)); card.append(artifactControl(job, f));
   }
   return card;
 }
@@ -217,7 +261,8 @@ async function refreshJobs() {
     }
     const busy = jobs.some(j => ['running', 'pausing'].includes(j.state));
     exportBusy = jobs.some(j => ['running', 'pausing', 'paused'].includes(j.state));
-    $('run').disabled = !previewToken || exportBusy;
+    $('saveRoot').disabled = exportBusy || savingRoot;
+    $('run').disabled = !previewToken || exportBusy || !outputReady || savingRoot;
     $('disconnect').disabled = exportBusy;
     text('jobStatus', busy ? 'Export in progress…' : exportBusy ? 'Export paused. Resume it below before starting another job.' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
     if (busy) pollTimer = setTimeout(refreshJobs, 650);
@@ -228,7 +273,7 @@ async function refreshJobs() {
 function syncSource() { const upload = !$('source').value; $('uploadLabel').hidden = !upload; $('upload').required = upload; }
 async function enterWorkspace(session) {
   setSession(session);
-  const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
+  const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults; applyRoot(cfg);
   for (const k of [...numeric, 'pit_keepalive']) $(k).value = d[k];
   defaultTimestamp = d.timestamp; defaultTimeSeries = d.TimeSeries; $('name').value = d.output_name || ''; $('format').value = d.output_format;
   for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
@@ -285,12 +330,14 @@ $('export').onsubmit = async e => {
     previewToken = p.token; text('count', `${number(p.total)} matching document${p.total === 1 ? '' : 's'}`);
     $('breakdown').replaceChildren(...Object.entries(p.counts).map(([index, n]) => el('li', `${index}: ${number(n)}`)));
     text('dsl', JSON.stringify(p.query, null, 2)); text('queryStatus', p.warning || 'Count complete. Nothing has been written.');
-    $('review').hidden = false; $('run').disabled = exportBusy;
+    text('plannedRoot', `Exporter folder: ${p.output_root} · Free space: ${bytes(p.output_free_bytes)}`);
+    $('plannedPaths').replaceChildren(...(p.output_paths || []).map(pathRow));
+    $('review').hidden = false; $('run').disabled = exportBusy || !outputReady || savingRoot;
   } catch (err) { if (seq === revision) text('queryStatus', err.message); }
   finally { $('preview').disabled = false; text('preview', 'Count matches'); }
 };
 $('run').onclick = async () => {
-  if (!previewToken || exportBusy) return;
+  if (!previewToken || exportBusy || !outputReady || savingRoot) return;
   const approved = previewToken; previewToken = ''; $('run').disabled = true; text('run', 'Starting…');
   try {
     await api('/api/start', {token: approved}); invalidate(); text('queryStatus', 'Export started. Follow progress in Results.');

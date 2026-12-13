@@ -57,6 +57,15 @@ vm.runInContext(source.slice(source.indexOf('async function loadFields('), sourc
   // The submit handler must show errors even when HTML native validation would suppress submit.
   vm.runInContext("let revision=0,previewToken='',exportBusy=false;", context);
   context.el = (tag, textContent) => ({tag, textContent});
+  vm.runInContext(source.slice(source.indexOf('let outputReady'), source.indexOf('function pathRow')), context);
+  context.pathRow = String;
+  const root = {output_root:'/exports', output_ready:true, output_free_bytes:2048, output_warning:'Low space'};
+  context.applyRoot(root); assert.match($('rootStatus').textContent, /2.0 KiB.*Low space/);
+  $('outputRoot').value = '/draft'; vm.runInContext('exportBusy=true', context);
+  context.api = () => assert.fail('paused export must block root save'); await $('saveRoot').onclick();
+  vm.runInContext('exportBusy=false', context);
+  context.api = async (url, body) => { assert.equal(url, '/api/output-root'); assert.equal(body.root,'/draft'); return root; };
+  await $('saveRoot').onclick(); assert.equal($('outputRoot').value,'/exports');
   context.query = () => ({index: 'logs-*'});
   context.selectTab = context.refreshJobs = () => {};
   vm.runInContext(source.slice(source.indexOf('function invalidate('), source.indexOf('function selectTab(')), context);
@@ -88,6 +97,9 @@ vm.runInContext(source.slice(source.indexOf('async function loadFields('), sourc
   assert.equal($('run').disabled, true);
   assert.equal($('review').hidden, true);
   context.api = async () => answer;
+  context.applyRoot({...root, output_ready:false}); await count(); assert.equal($('run').disabled,true);
+  context.api = () => assert.fail('unready folder must block start'); await $('run').onclick();
+  context.applyRoot(root); context.api = async () => answer;
   await count();
   assert.equal($('count').textContent, '0 matching documents');
   assert.equal($('run').disabled, false);
