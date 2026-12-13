@@ -22,6 +22,7 @@ ASSETS = Path(__file__).with_name("web")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/transfer.js": ("transfer.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
 }
 
@@ -29,7 +30,9 @@ STATIC = {
 def lan_address():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
-            probe.connect(("10.255.255.255", 1))  # routing lookup only; no packet leaves
+            probe.connect(
+                ("10.255.255.255", 1)
+            )  # routing lookup only; no packet leaves
             return probe.getsockname()[0]
         except OSError:
             return "127.0.0.1"
@@ -55,7 +58,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # Paths and query strings can contain investigation details.
 
-    def headers_for(self, status, length, mime, attachment=None, cookie=None, location=None, extra=None):
+    def headers_for(
+        self,
+        status,
+        length,
+        mime,
+        attachment=None,
+        cookie=None,
+        location=None,
+        extra=None,
+    ):
         self.send_response(status)
         for k, v in {
             "Content-Type": mime,
@@ -82,7 +94,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def reply(self, status, data, mime="application/json; charset=utf-8"):
-        body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=True).encode()
+        body = (
+            data
+            if isinstance(data, bytes)
+            else json.dumps(data, ensure_ascii=True).encode()
+        )
         self.headers_for(status, len(body), mime)
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -127,9 +143,9 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if not write:
             return True
-        return self.headers.get_all("Origin", []) == [self.origin] and self.headers.get_all("X-Export-Token", []) == [
-            self.server.nonce
-        ]
+        return self.headers.get_all("Origin", []) == [
+            self.origin
+        ] and self.headers.get_all("X-Export-Token", []) == [self.server.nonce]
 
     def send_artifact(self, ident):
         jobs = self.server.jobs
@@ -143,23 +159,18 @@ class Handler(BaseHTTPRequestHandler):
             start, end, status = 0, size - 1, 200
             ranges = self.headers.get_all("Range", [])
             if ranges and self.headers.get_all("If-Range", [tag]) == [tag]:
-                match = (
-                    re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", ranges[0], re.I) if len(ranges) == 1 else None
-                )
-                if match and any(match.groups()):
-                    first, last = match.groups()
-                    start = int(first) if first else max(0, size - int(last))
-                    if first and last:
-                        end = min(end, int(last))
-                else:
-                    start = size
+                start, end = self.range_bounds(ranges, size)
                 if start > end:
                     extra["Content-Range"] = f"bytes */{size}"
-                    return self.headers_for(416, 0, "application/octet-stream", extra=extra)
+                    return self.headers_for(
+                        416, 0, "application/octet-stream", extra=extra
+                    )
                 extra["Content-Range"] = f"bytes {start}-{end}/{size}"
                 status = 206
             remaining = end - start + 1
-            self.headers_for(status, remaining, "application/octet-stream", path.name, extra=extra)
+            self.headers_for(
+                status, remaining, "application/octet-stream", path.name, extra=extra
+            )
             if self.command == "HEAD":
                 return
             file.seek(start)
@@ -169,6 +180,20 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(block)
                 remaining -= len(block)
+
+    @staticmethod
+    def range_bounds(ranges, size):
+        match = (
+            re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", ranges[0], re.I)
+            if len(ranges) == 1
+            else None
+        )
+        if not match or not any(match.groups()):
+            return size, size - 1
+        first, last = match.groups()
+        if not first:
+            return max(0, size - int(last)), size - 1
+        return int(first), min(size - 1, int(last)) if last else size - 1
 
     def do_HEAD(self):
         if not self.allowed():
@@ -183,7 +208,9 @@ class Handler(BaseHTTPRequestHandler):
             # First visit: the printed link trades its key for a cookie, then drops the key from the URL.
             given = dict(parse_qsl(url.query, max_num_fields=1)).get("key", "")
             if not secrets.compare_digest(given, self.server.nonce):
-                return self.reply(403, {"error": "Open the link printed by the exporter."})
+                return self.reply(
+                    403, {"error": "Open the link printed by the exporter."}
+                )
             self.headers_for(
                 303,
                 0,
@@ -210,13 +237,22 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/session":
                 result = jobs.session_state()
             elif self.path == "/api/indices":
-                rows = jobs.es().cat.indices(format="json", h="index", expand_wildcards="open")
+                rows = jobs.es().cat.indices(
+                    format="json", h="index", expand_wildcards="open"
+                )
                 names = sorted({r["index"] for r in rows})
                 result = cli.index_choices(names)
             elif url.path == "/api/fields":
-                params = dict(parse_qsl(url.query, max_num_fields=1, strict_parsing=True))
-                caps = cli.searchable_field_capabilities(jobs.es(), index_name(params.get("index")))
-                result = [{"name": name, "type": ", ".join(sorted(caps[name]))} for name in sorted(caps)]
+                params = dict(
+                    parse_qsl(url.query, max_num_fields=1, strict_parsing=True)
+                )
+                caps = cli.searchable_field_capabilities(
+                    jobs.es(), index_name(params.get("index"))
+                )
+                result = [
+                    {"name": name, "type": ", ".join(sorted(caps[name]))}
+                    for name in sorted(caps)
+                ]
             elif self.path == "/api/jobs":
                 result = jobs.history()
             elif url.path.startswith("/files/") and not url.query:
@@ -231,7 +267,9 @@ class Handler(BaseHTTPRequestHandler):
         except NotFoundError:
             self.reply(
                 404,
-                {"error": "No index matches that name. Check the spelling or your read access."},
+                {
+                    "error": "No index matches that name. Check the spelling or your read access."
+                },
             )
         except Exception:
             self.reply(
@@ -243,7 +281,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.allowed(write=True):
-            return self.reply(403, {"error": "Open the local app and refresh the page."})
+            return self.reply(
+                403, {"error": "Open the local app and refresh the page."}
+            )
         try:
             url = urlsplit(self.path)
             paths = (
@@ -266,11 +306,16 @@ class Handler(BaseHTTPRequestHandler):
             ):
                 return self.reply(411, {"error": "A fixed content length is required."})
             length = int(sizes[0])
-            upload = url.path == "/api/filter" and self.headers.get_content_type() == "application/octet-stream"
+            upload = (
+                url.path == "/api/filter"
+                and self.headers.get_content_type() == "application/octet-stream"
+            )
             if length > (512 * 1024 * 1024 if upload else 64 * 1024):
                 return self.reply(
                     413,
-                    {"error": "File exceeds 512 MiB, or form exceeds 64 KiB. Use the CLI for larger local files."},
+                    {
+                        "error": "File exceeds 512 MiB, or form exceeds 64 KiB. Use the CLI for larger local files."
+                    },
                 )
             jobs = self.server.jobs
             if upload:
@@ -306,9 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif url.path == "/api/start":
                     result = {"id": jobs.start(data.get("token"))}
                 else:
-                    if not isinstance(data.get("source"), str) or not data["source"]:
-                        raise InputError("Choose a previous result or upload a file.")
-                    result = {"id": jobs.filter(None, 0, data, data["source"])}
+                    result = self.filter_previous(jobs, data)
             self.reply(200, result)
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -319,8 +362,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.reply(
                 502,
-                {"error": "Request failed. Check Elasticsearch access or available disk space."},
+                {
+                    "error": "Request failed. Check Elasticsearch access or available disk space."
+                },
             )
+
+    @staticmethod
+    def filter_previous(jobs, data):
+        if not isinstance(data.get("source"), str) or not data["source"]:
+            raise InputError("Choose a previous result or upload a file.")
+        return {"id": jobs.filter(None, 0, data, data["source"])}
 
 
 if __name__ == "__main__":

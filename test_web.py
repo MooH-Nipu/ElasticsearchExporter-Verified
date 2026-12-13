@@ -38,14 +38,24 @@ class QueryTests(unittest.TestCase):
             compile_query("status:0 or status:1 AND NOT status:2", CAPS),
             {
                 "bool": {
-                    "should": [a, {"bool": {"filter": [b, {"bool": {"must_not": [c]}}]}}],
+                    "should": [
+                        a,
+                        {"bool": {"filter": [b, {"bool": {"must_not": [c]}}]}},
+                    ],
                     "minimum_should_match": 1,
                 }
             },
         )
         self.assertEqual(
             compile_query("(status:0 OR status:1) and status:2", CAPS),
-            {"bool": {"filter": [{"bool": {"should": [a, b], "minimum_should_match": 1}}, c]}},
+            {
+                "bool": {
+                    "filter": [
+                        {"bool": {"should": [a, b], "minimum_should_match": 1}},
+                        c,
+                    ]
+                }
+            },
         )
 
     def test_quotes_wildcards_existence_and_keyword_resolution(self):
@@ -56,7 +66,9 @@ class QueryTests(unittest.TestCase):
             'message:"literal*"': {"match_phrase": {"message": "literal*"}},
             "waf.scr:*": {"exists": {"field": "waf.scr"}},
             'message:"AND"': {"match_phrase": {"message": "AND"}},
-            r'message:"a \"quote\" and \\ slash"': {"match_phrase": {"message": 'a "quote" and \\ slash'}},
+            r'message:"a \"quote\" and \\ slash"': {
+                "match_phrase": {"message": 'a "quote" and \\ slash'}
+            },
         }
         for expression, expected in cases.items():
             with self.subTest(expression=expression):
@@ -93,7 +105,9 @@ class QueryTests(unittest.TestCase):
                 compile_query(expression, CAPS)
 
     def test_utc_conversion_keeps_subsecond_end_bounds(self):
-        self.assertEqual(to_utc("2026-12-12T23:59:59.999"), "2026-12-12T16:59:59.999000Z")
+        self.assertEqual(
+            to_utc("2026-12-12T23:59:59.999"), "2026-12-12T16:59:59.999000Z"
+        )
         self.assertEqual(to_utc("2026-12-12T23:59:59Z"), "2026-12-12T23:59:59Z")
 
 
@@ -115,12 +129,22 @@ class WebTests(unittest.TestCase):
             "hits": {
                 "total": 1,
                 "hits": [
-                    {"_id": "r", "_index": "logs-1", "_source": {"message": "a,b"}, "sort": ["2025-01-01T00:00:00Z", 1]}
+                    {
+                        "_id": "r",
+                        "_index": "logs-1",
+                        "_source": {"message": "a,b"},
+                        "sort": ["2025-01-01T00:00:00Z", 1],
+                    }
                 ],
             },
         }
         self.jobs = Jobs(
-            dict(settings, backup_folder=temp.name, web_settings_path=self.root / "settings.json", es=self.es)
+            dict(
+                settings,
+                backup_folder=temp.name,
+                web_settings_path=self.root / "settings.json",
+                es=self.es,
+            )
         )
 
     def test_root_persistence_and_failure(self):
@@ -130,17 +154,28 @@ class WebTests(unittest.TestCase):
         self.jobs.set_root(str(second))
         self.assertEqual(json.loads(sidecar.read_text()), {"output_root": str(second)})
         self.assertEqual(Jobs(self.jobs.settings).root, second)
-        for bad in ("C:relative", str(second / ".."), str(self.root / "missing"), "\x00", "x" * 5000):
+        for bad in (
+            "C:relative",
+            str(second / ".."),
+            str(self.root / "missing"),
+            "\x00",
+            "x" * 5000,
+        ):
             with self.subTest(bad=bad[:40]), self.assertRaises(InputError):
                 self.jobs.set_root(bad)
         token = self.jobs.preview({"index": "logs-*"})["token"]
         with (
-            patch("WebStorage.tempfile.NamedTemporaryFile", side_effect=PermissionError) as probe,
+            patch(
+                "WebStorage.tempfile.NamedTemporaryFile", side_effect=PermissionError
+            ) as probe,
             self.assertRaises(InputError),
         ):
             self.jobs.set_root(str(self.root))
         probe.assert_called_once_with(dir=self.root)
-        with patch("WebStorage.os.replace", side_effect=PermissionError), self.assertRaises(InputError):
+        with (
+            patch("WebStorage.os.replace", side_effect=PermissionError),
+            self.assertRaises(InputError),
+        ):
             self.jobs.set_root(str(self.root))
         self.assertEqual(self.jobs.root, second)
         self.assertIn(token, self.jobs.previews)
@@ -177,7 +212,7 @@ class WebTests(unittest.TestCase):
     def test_space_failure_at_checkpoint_and_conversion(self):
         import errno
 
-        with patch("WebExports.check_space", side_effect=OSError(errno.ENOSPC, "full")):
+        with patch("WebStorage.check_space", side_effect=OSError(errno.ENOSPC, "full")):
             job = self.run_job(format="csv")
         directory = Path(job["paths"][0])
         self.assertEqual(job["state"], "failed")
@@ -186,7 +221,9 @@ class WebTests(unittest.TestCase):
         self.assertFalse((directory / "all.checksums").exists())
         # The only hit is already represented in the resumed checkpoint.
         self.es.search.return_value["hits"] = {"total": 0, "hits": []}
-        with patch("WebFiles.engine.convertCSV", side_effect=OSError(errno.ENOSPC, "full")):
+        with patch(
+            "WebFiles.engine.convertCSV", side_effect=OSError(errno.ENOSPC, "full")
+        ):
             job = self.run_job(format="csv")
         self.assertEqual(job["state"], "failed")
         self.assertTrue(list(directory.glob("*.ndjson")))
@@ -203,7 +240,11 @@ class WebTests(unittest.TestCase):
         def page(i, total):
             response = deepcopy(self.es.search.return_value)
             hit = response["hits"]["hits"][0]
-            hit.update(_id=str(i), _source={"message": str(i)}, sort=[f"2025-01-01T00:00:0{i}Z", i])
+            hit.update(
+                _id=str(i),
+                _source={"message": str(i)},
+                sort=[f"2025-01-01T00:00:0{i}Z", i],
+            )
             response["hits"]["total"] = total
             return response
 
@@ -241,7 +282,10 @@ class WebTests(unittest.TestCase):
                     return real_replace(src, dst)
 
                 options = dict(folder=fault, fields="message", format="csv")
-                with patch("ElasticExporter.open", faulty_open), patch("os.replace", faulty_replace):
+                with (
+                    patch("ElasticExporter.open", faulty_open),
+                    patch("os.replace", faulty_replace),
+                ):
                     job = self.run_job(**options)
                 directory = Path(job["paths"][0])
                 self.assertEqual(job["state"], "failed")
@@ -251,14 +295,24 @@ class WebTests(unittest.TestCase):
                 lines = raw.read_text().splitlines()
                 self.assertEqual(json.loads(lines[0])["message"], "1")
                 self.assertEqual(
-                    lines[1] if fault == "flush" else json.loads(lines[1])["message"], "{" if fault == "flush" else "2"
+                    lines[1] if fault == "flush" else json.loads(lines[1])["message"],
+                    "{" if fault == "flush" else "2",
                 )
                 if fault != "csv-finalize":
-                    self.assertEqual(json.loads(raw.with_suffix(".ndjson.checkpoint").read_text())["lines"], 1)
+                    self.assertEqual(
+                        json.loads(raw.with_suffix(".ndjson.checkpoint").read_text())[
+                            "lines"
+                        ],
+                        1,
+                    )
                 self.es.search.side_effect = [page(2, 1)]
                 self.assertEqual(self.run_job(**options)["state"], "complete")
-                with raw.with_suffix(".csv").open(newline="", encoding="utf-8-sig") as f:
-                    self.assertEqual([row["message"] for row in csv.DictReader(f)], ["1", "2"])
+                with raw.with_suffix(".csv").open(
+                    newline="", encoding="utf-8-sig"
+                ) as f:
+                    self.assertEqual(
+                        [row["message"] for row in csv.DictReader(f)], ["1", "2"]
+                    )
 
     def test_registered_artifact_ranges_after_root_change(self):
         from http.client import HTTPConnection
@@ -292,16 +346,26 @@ class WebTests(unittest.TestCase):
                         conn.close()
 
                 status, headers, body = request("HEAD")
-                self.assertEqual((status, body, headers["Content-Length"]), (200, b"", str(offset + 3)))
+                self.assertEqual(
+                    (status, body, headers["Content-Length"]),
+                    (200, b"", str(offset + 3)),
+                )
                 tag = headers["ETag"]
                 for value, expected in [
                     (f"bytes={offset}-", b"end"),
                     ("bytes=-2", b"nd"),
                     (f"bytes={offset}-{offset}", b"e"),
                 ]:
-                    status, headers, body = request("GET", Range=value, **{"If-Range": tag})
+                    status, headers, body = request(
+                        "GET", Range=value, **{"If-Range": tag}
+                    )
                     self.assertEqual((status, body), (206, expected))
-                for value in ("bytes=-0", "bytes=4-3", "bytes=0-1,3-4", "bytes=" + "1" * 200 + "-"):
+                for value in (
+                    "bytes=-0",
+                    "bytes=4-3",
+                    "bytes=0-1,3-4",
+                    "bytes=" + "1" * 200 + "-",
+                ):
                     self.assertEqual(request("GET", Range=value)[0], 416)
                 replacement = self.root / "replacement"
                 with replacement.open("wb") as stream:
@@ -348,25 +412,51 @@ class WebTests(unittest.TestCase):
         clauses = preview["query"]["bool"]
         self.assertEqual(
             clauses["filter"][0],
-            {"bool": {"filter": [{"term": {"waf.scr": "192.168.31.1"}}, {"term": {"waf.desti": "192.168.31.2"}}]}},
+            {
+                "bool": {
+                    "filter": [
+                        {"term": {"waf.scr": "192.168.31.1"}},
+                        {"term": {"waf.desti": "192.168.31.2"}},
+                    ]
+                }
+            },
         )
         self.assertEqual(
             clauses["filter"][1],
-            {"range": {"@timestamp": {"gte": "2026-12-11T17:00:00Z", "lte": "2026-12-12T16:59:59.999000Z"}}},
+            {
+                "range": {
+                    "@timestamp": {
+                        "gte": "2026-12-11T17:00:00Z",
+                        "lte": "2026-12-12T16:59:59.999000Z",
+                    }
+                }
+            },
         )
-        self.assertEqual(clauses["must_not"], [{"term": {"agent.name.keyword": "health"}}])
+        self.assertEqual(
+            clauses["must_not"], [{"term": {"agent.name.keyword": "health"}}]
+        )
         self.assertEqual(self.es.count.call_args.kwargs["query"], preview["query"])
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_time_ordering_handles_fractional_seconds_and_explicit_offsets(self):
         self.assertEqual(
-            self.jobs.preview({"index": "logs-*", "start": "2026-12-12T00:00:00", "end": "2026-12-12T00:00:00.999"})[
-                "total"
-            ],
+            self.jobs.preview(
+                {
+                    "index": "logs-*",
+                    "start": "2026-12-12T00:00:00",
+                    "end": "2026-12-12T00:00:00.999",
+                }
+            )["total"],
             1,
         )
         with self.assertRaisesRegex(InputError, "Start must not"):
-            self.jobs.preview({"index": "logs-*", "start": "2026-12-12T00:00:00.999", "end": "2026-12-12T00:00:00"})
+            self.jobs.preview(
+                {
+                    "index": "logs-*",
+                    "start": "2026-12-12T00:00:00.999",
+                    "end": "2026-12-12T00:00:00",
+                }
+            )
 
     def test_exclusive_end_keeps_the_whole_date_nanos_day(self):
         preview = self.jobs.preview(
@@ -378,12 +468,20 @@ class WebTests(unittest.TestCase):
                 "advanced": {"timestamp": "event.created"},
             }
         )
-        bounds = next(c["range"]["event.created"] for c in preview["query"]["bool"]["filter"] if "range" in c)
-        self.assertEqual(bounds, {"gte": "2026-12-11T17:00:00Z", "lt": "2026-12-12T17:00:00Z"})
+        bounds = next(
+            c["range"]["event.created"]
+            for c in preview["query"]["bool"]["filter"]
+            if "range" in c
+        )
+        self.assertEqual(
+            bounds, {"gte": "2026-12-11T17:00:00Z", "lt": "2026-12-12T17:00:00Z"}
+        )
         from datetime import datetime
 
         tail = datetime.fromisoformat("2026-12-12T16:59:59.999500+00:00")
-        self.assertLess(tail, datetime.fromisoformat(bounds["lt"].replace("Z", "+00:00")))
+        self.assertLess(
+            tail, datetime.fromisoformat(bounds["lt"].replace("Z", "+00:00"))
+        )
         for options in ({"end_exclusive": True}, {"end_exclusive": "true"}):
             with self.subTest(options=options), self.assertRaises(InputError):
                 self.jobs.preview(dict(index="logs-*", **options))
@@ -392,7 +490,11 @@ class WebTests(unittest.TestCase):
         for options in (
             {"query": 'waf.src: "192.168.31.1"'},
             {"query": ["message:a"]},
-            {"start": "2026-12-12", "end": "2026-12-13", "advanced": {"timestamp": "message"}},
+            {
+                "start": "2026-12-12",
+                "end": "2026-12-13",
+                "advanced": {"timestamp": "message"},
+            },
         ):
             with self.subTest(options=options), self.assertRaises(InputError):
                 self.jobs.preview(dict(index="logs-*", **options))
@@ -403,7 +505,9 @@ class WebTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "metadata access"):
             self.jobs.preview({"index": "logs-*", "query": "message:a"})
         self.es.count.assert_not_called()
-        self.assertEqual(self.jobs.preview({"index": "logs-*", "query": ""})["total"], 1)
+        self.assertEqual(
+            self.jobs.preview({"index": "logs-*", "query": ""})["total"], 1
+        )
 
     def test_preview_does_not_write_or_open_pit(self):
         self.assertEqual(self.jobs.preview({"index": "logs-*"})["total"], 1)
@@ -419,7 +523,10 @@ class WebTests(unittest.TestCase):
         data, check, manifest = [self.jobs.artifact(f["id"]) for f in job["files"]]
         self.assertEqual(data.read_bytes(), b'message\r\n"a,b"\r\n')
         record = json.loads(manifest.read_bytes())[data.name]
-        self.assertEqual((record["events"], record["sha1"]), (1, hashlib.sha1(data.read_bytes()).hexdigest()))
+        self.assertEqual(
+            (record["events"], record["sha1"]),
+            (1, hashlib.sha1(data.read_bytes()).hexdigest()),
+        )
         self.assertEqual(manifest.read_bytes(), check.read_bytes())
         self.es.close_point_in_time.assert_called_once_with(body={"id": "new"})
         self.assertEqual(self.run_job(**opts)["rows"][0]["state"], "skipped")
@@ -429,8 +536,12 @@ class WebTests(unittest.TestCase):
 
     def test_pause_then_resume_split_with_fresh_pit(self):
         self.es.indices.get.return_value = {"logs-1": {}, "logs-2": {}}
-        self.es.count.side_effect = lambda index, **kw: {"count": 1 if index == "logs-1" else 2}
-        self.es.open_point_in_time.side_effect = [{"id": n} for n in ("first", "partial", "fresh")]
+        self.es.count.side_effect = lambda index, **kw: {
+            "count": 1 if index == "logs-1" else 2
+        }
+        self.es.open_point_in_time.side_effect = [
+            {"id": n} for n in ("first", "partial", "fresh")
+        ]
         entered, release = threading.Event(), threading.Event()
 
         def page(pit, query, **kw):
@@ -439,8 +550,15 @@ class WebTests(unittest.TestCase):
                 entered.set()
                 self.assertTrue(release.wait(5))
             if pid == "fresh":
-                self.assertIn({"ids": {"values": ["partial"]}}, query["bool"]["filter"][-1]["bool"]["must_not"])
-            hit = dict(self.es.search.return_value["hits"]["hits"][0], _id=pid, _source={"message": pid})
+                self.assertIn(
+                    {"ids": {"values": ["partial"]}},
+                    query["bool"]["filter"][-1]["bool"]["must_not"],
+                )
+            hit = dict(
+                self.es.search.return_value["hits"]["hits"][0],
+                _id=pid,
+                _source={"message": pid},
+            )
             return {
                 "timed_out": False,
                 "_shards": {"failed": 0},
@@ -449,7 +567,15 @@ class WebTests(unittest.TestCase):
 
         self.es.search.side_effect = page
         self.jobs.settings.update(TimeSeries=True, resume=True)
-        preview = self.jobs.preview(dict(index="logs-*", split=True, format="csv", name="sample", fields="message"))
+        preview = self.jobs.preview(
+            dict(
+                index="logs-*",
+                split=True,
+                format="csv",
+                name="sample",
+                fields="message",
+            )
+        )
         ident = self.jobs.start(preview["token"])
 
         def settled():
@@ -470,10 +596,18 @@ class WebTests(unittest.TestCase):
         self.assertEqual([r["exported"] for r in paused["rows"]], [1, 1])
         (raw,) = self.root.rglob("*.ndjson")
         self.assertEqual(json.loads(raw.read_text()), {"message": "partial"})
-        self.assertEqual(json.loads(raw.with_suffix(".ndjson.checkpoint").read_text())["lines"], 1)
-        self.assertFalse(list(raw.parent.glob("*.checksums")) + list(raw.parent.glob("*.csv")))
-        self.assertEqual(self.es.close_point_in_time.call_args.kwargs["body"], {"id": "partial"})
-        fresh_token = self.jobs.preview(dict(index="logs-*", name="different-output"))["token"]
+        self.assertEqual(
+            json.loads(raw.with_suffix(".ndjson.checkpoint").read_text())["lines"], 1
+        )
+        self.assertFalse(
+            list(raw.parent.glob("*.checksums")) + list(raw.parent.glob("*.csv"))
+        )
+        self.assertEqual(
+            self.es.close_point_in_time.call_args.kwargs["body"], {"id": "partial"}
+        )
+        fresh_token = self.jobs.preview(dict(index="logs-*", name="different-output"))[
+            "token"
+        ]
         with self.assertRaisesRegex(InputError, "paused"):
             self.jobs.start(fresh_token)
         for fn in (
@@ -493,9 +627,18 @@ class WebTests(unittest.TestCase):
         self.assertEqual(len(done["files"]), 6)
         csv, _, manifest = [self.jobs.artifact(f["id"]) for f in done["files"][3:]]
         self.assertEqual(csv.read_text().splitlines(), ["message", "partial", "fresh"])
-        self.assertEqual(json.loads(manifest.read_text())[csv.name]["sha1"], hashlib.sha1(csv.read_bytes()).hexdigest())
+        self.assertEqual(
+            json.loads(manifest.read_text())[csv.name]["sha1"],
+            hashlib.sha1(csv.read_bytes()).hexdigest(),
+        )
         self.assertEqual(self.es.close_point_in_time.call_count, 3)
-        for job, action in ((ident, "pause"), (ident, "resume"), ([], "pause"), ("unknown", "pause"), (ident, {})):
+        for job, action in (
+            (ident, "pause"),
+            (ident, "resume"),
+            ([], "pause"),
+            ("unknown", "pause"),
+            (ident, {}),
+        ):
             with self.assertRaises(InputError):
                 self.jobs.control(job, action)
 
@@ -514,7 +657,9 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.jobs.history()[0]["state"], "paused")
         (raw,) = self.root.rglob("*.ndjson")
         before = raw.read_bytes()
-        with patch.object(self.es, "count", side_effect=ConnectionError("cluster offline")):
+        with patch.object(
+            self.es, "count", side_effect=ConnectionError("cluster offline")
+        ):
             with self.assertRaisesRegex(InputError, "Partial files kept"):
                 self.jobs.control(ident, "resume")
         self.assertEqual(self.jobs.history()[0]["state"], "failed")
@@ -572,10 +717,18 @@ class WebTests(unittest.TestCase):
         self.assertFalse(list(self.root.rglob("*.checksums")))
 
     def test_exact_source_requires_one_exact_filter(self):
-        for include in ([], ["agent.name=alpha", "event.kind=event"], ["agent.name=al*"]):
+        for include in (
+            [],
+            ["agent.name=alpha", "event.kind=event"],
+            ["agent.name=al*"],
+        ):
             with self.subTest(include=include), self.assertRaises(InputError):
-                self.jobs.preview({"index": "logs-*", "include": include, "exact_source": True})
-        preview = self.jobs.preview({"index": "logs-*", "include": ["agent.name=alpha"], "exact_source": True})
+                self.jobs.preview(
+                    {"index": "logs-*", "include": include, "exact_source": True}
+                )
+        preview = self.jobs.preview(
+            {"index": "logs-*", "include": ["agent.name=alpha"], "exact_source": True}
+        )
         self.assertEqual(preview["counts"], {"logs-*": 1})
 
     def test_split_counts_every_concrete_index(self):
@@ -599,7 +752,10 @@ class WebTests(unittest.TestCase):
         info = {"file": "logs.ndjson", "field": "agent.name", "values": "e*"}
         ident = self.jobs.filter(io.BytesIO(raw), len(raw), info)
         job = next(j for j in self.jobs.history() if j["id"] == ident)
-        self.assertEqual(self.jobs.artifact(job["files"][0]["id"]).read_bytes().splitlines(), raw.splitlines()[:1])
+        self.assertEqual(
+            self.jobs.artifact(job["files"][0]["id"]).read_bytes().splitlines(),
+            raw.splitlines()[:1],
+        )
         self.assertEqual(self.es.mock_calls, [])
 
     def test_no_session_means_no_elasticsearch_call(self):
@@ -628,11 +784,25 @@ class WebTests(unittest.TestCase):
     def test_connect_stores_session_in_memory_and_disconnect_drops_it(self):
         bare = Jobs(dict(self.jobs.settings, es=None))
         client = Mock()
-        client.info.return_value = {"cluster_name": "lab", "version": {"number": "8.13.0"}}
-        with patch("ElasticExporterSettings.make_client", return_value=client) as factory:
-            state = bare.connect({"url": "https://192.168.31.1:9200", "username": "elastic", "password": "pw"})
+        client.info.return_value = {
+            "cluster_name": "lab",
+            "version": {"number": "8.13.0"},
+        }
+        with patch(
+            "ElasticExporterSettings.make_client", return_value=client
+        ) as factory:
+            state = bare.connect(
+                {
+                    "url": "https://192.168.31.1:9200",
+                    "username": "elastic",
+                    "password": "pw",
+                }
+            )
         factory.assert_called_once_with("https://192.168.31.1:9200", "elastic", "pw")
-        self.assertEqual((state["connected"], state["cluster"], state["version"]), (True, "lab", "8.13.0"))
+        self.assertEqual(
+            (state["connected"], state["cluster"], state["version"]),
+            (True, "lab", "8.13.0"),
+        )
         self.assertEqual(state["source"], "form")
         self.assertIs(bare.es(), client)
         self.assertEqual(bare.disconnect(), {"connected": False})
@@ -644,15 +814,28 @@ class WebTests(unittest.TestCase):
         bare = Jobs(dict(self.jobs.settings, es=None))
         client = Mock()
         client.info.return_value = {"name": "kibana"}
-        with patch("ElasticExporterSettings.make_client", return_value=client), self.assertRaises(InputError):
+        with (
+            patch("ElasticExporterSettings.make_client", return_value=client),
+            self.assertRaises(InputError),
+        ):
             bare.connect({"url": "https://host:9200"})
         self.assertIsNone(bare.session)
         client.close.assert_called_once()
+        client.close.side_effect = OSError("cleanup failed")
+        with (
+            patch("ElasticExporterSettings.make_client", return_value=client),
+            self.assertLogs(level="WARNING"),
+        ):
+            with self.assertRaisesRegex(InputError, "did not answer as Elasticsearch"):
+                bare.connect({"url": "https://host:9200"})
 
     def test_connect_says_which_machine_must_reach_the_cluster(self):
         bare = Jobs(dict(self.jobs.settings, es=None))
         for error, expected in (
-            (OSError(113, "No route to host"), "unreachable from this machine (No route to host)"),
+            (
+                OSError(113, "No route to host"),
+                "unreachable from this machine (No route to host)",
+            ),
             (ConnectionRefusedError(111, "Connection refused"), "Connection refused"),
         ):
             with (
