@@ -199,7 +199,7 @@ def save_upload(path, stream, length):
             length -= len(block)
 
 
-def export_directory(root, folder, session, index, base, *, create=True):
+def export_directory(folder, session, index, base):
     # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
     signature = [
         session.get("url", ""),
@@ -217,15 +217,10 @@ def export_directory(root, folder, session, index, base, *, create=True):
     fingerprint = hashlib.sha256(
         json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()
     ).hexdigest()[:20]
-    directory = inside(root, "web", folder, base["output_name"], fingerprint)
-    if create:
-        if not root.is_dir():
-            raise InputError("Output folder unavailable.")
-        directory.mkdir(parents=True, exist_ok=True)
-    return directory
+    return inside(base["web_root"], "web", folder, base["output_name"], fingerprint)
 
 
-def filter_output(root, source, stream, length, data):
+def filter_output(root, source, upload, data):
     field = short(data.get("field", "agent.name"), 255)
     values = FilterExport.patterns([short(data.get("values", ""), 4096)])
     if not field:
@@ -246,7 +241,7 @@ def filter_output(root, source, stream, length, data):
     with tempfile.TemporaryDirectory(dir=folder) as td:
         if source is None:
             source = Path(td) / ("input" + suffix)
-            save_upload(source, stream, length)
+            save_upload(source, *upload)
         try:
             scanned, kept = FilterExport.filter_file(source, output, field, values)
         except (ValueError, KeyError, AttributeError, TypeError) as exc:

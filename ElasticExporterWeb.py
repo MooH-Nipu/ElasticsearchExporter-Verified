@@ -159,18 +159,7 @@ class Handler(BaseHTTPRequestHandler):
             start, end, status = 0, size - 1, 200
             ranges = self.headers.get_all("Range", [])
             if ranges and self.headers.get_all("If-Range", [tag]) == [tag]:
-                match = (
-                    re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", ranges[0], re.I)
-                    if len(ranges) == 1
-                    else None
-                )
-                if match and any(match.groups()):
-                    first, last = match.groups()
-                    start = int(first) if first else max(0, size - int(last))
-                    if first and last:
-                        end = min(end, int(last))
-                else:
-                    start = size
+                start, end = self.range_bounds(ranges, size)
                 if start > end:
                     extra["Content-Range"] = f"bytes */{size}"
                     return self.headers_for(
@@ -191,6 +180,20 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(block)
                 remaining -= len(block)
+
+    @staticmethod
+    def range_bounds(ranges, size):
+        match = (
+            re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", ranges[0], re.I)
+            if len(ranges) == 1
+            else None
+        )
+        if not match or not any(match.groups()):
+            return size, size - 1
+        first, last = match.groups()
+        if not first:
+            return max(0, size - int(last)), size - 1
+        return int(first), min(size - 1, int(last)) if last else size - 1
 
     def do_HEAD(self):
         if not self.allowed():
@@ -348,9 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif url.path == "/api/start":
                     result = {"id": jobs.start(data.get("token"))}
                 else:
-                    if not isinstance(data.get("source"), str) or not data["source"]:
-                        raise InputError("Choose a previous result or upload a file.")
-                    result = {"id": jobs.filter(None, 0, data, data["source"])}
+                    result = self.filter_previous(jobs, data)
             self.reply(200, result)
         except (BrokenPipeError, ConnectionResetError):
             return
@@ -365,6 +366,12 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "Request failed. Check Elasticsearch access or available disk space."
                 },
             )
+
+    @staticmethod
+    def filter_previous(jobs, data):
+        if not isinstance(data.get("source"), str) or not data["source"]:
+            raise InputError("Choose a previous result or upload a file.")
+        return {"id": jobs.filter(None, 0, data, data["source"])}
 
 
 if __name__ == "__main__":

@@ -64,16 +64,7 @@ def checked_client(url, username=None, password=None):
             raise ValueError("%s did not answer as Elasticsearch." % host)
         return client, info
     except Exception as exc:
-        if client is not None:
-            closer = getattr(client, "close", None)
-            if callable(closer):
-                try:
-                    closer()
-                except Exception as cleanup:
-                    logging.warning(
-                        "Elasticsearch client close failed (%s).",
-                        type(cleanup).__name__,
-                    )
+        close_client(client)
         if isinstance(exc, OSError):
             detail = (
                 "unreachable from this machine (%s) — start the exporter on a host that can reach it"
@@ -82,6 +73,15 @@ def checked_client(url, username=None, password=None):
         else:
             detail = (str(exc).splitlines() or [""])[0][:200] or type(exc).__name__
         raise ValueError("Cannot use %s: %s" % (host, detail)) from exc
+
+
+def close_client(client):
+    try:
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            closer()
+    except Exception as exc:
+        logging.warning("Elasticsearch client close failed (%s).", type(exc).__name__)
 
 
 def create_client():
