@@ -168,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
       return self.reply(403,{'error':'Open the local app and refresh the page.'})
     try:
       url = urlsplit(self.path)
-      paths = ('/api/connect','/api/disconnect','/api/preview','/api/start','/api/filter')
+      paths = ('/api/connect','/api/disconnect','/api/preview','/api/start','/api/control','/api/filter')
       if url.path not in paths:
         return self.reply(404,{'error':'Not found.'})
       sizes = self.headers.get_all('Content-Length',[])
@@ -196,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
           result = jobs.disconnect()
         elif url.path=='/api/preview':
           result = jobs.preview(data)
+        elif url.path=='/api/control':
+          result = jobs.control(data.get('id'), data.get('action'))
         elif url.path=='/api/start':
           result = {'id':jobs.start(data.get('token'))}
         else:
