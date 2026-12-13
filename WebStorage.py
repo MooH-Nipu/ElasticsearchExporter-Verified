@@ -126,7 +126,7 @@ def check_space(directory, remaining):
         raise InputError(RECOVERY)
 
 
-def page_monitor(directory, base, job, row, lock, check_pause):
+def page_monitor(directory, base, matched, on_page):
     raw = directory / (base["FileNameOther"] + ".ndjson")
     estimate = None
 
@@ -134,7 +134,7 @@ def page_monitor(directory, base, job, row, lock, check_pause):
         nonlocal estimate
         written = raw.stat().st_size if raw.exists() else 0
         if estimate is None and done:
-            estimate = (written * row["matched"] + done - 1) // done
+            estimate = (written * matched + done - 1) // done
         projected = max(estimate or 0, written)
         check_space(
             directory,
@@ -142,9 +142,11 @@ def page_monitor(directory, base, job, row, lock, check_pause):
         )
         if estimate is not None:
             line += f" · NDJSON estimate: {estimate:,} bytes (not guaranteed)"
-        with lock:
-            row["exported"], job["progress"] = done, line
-        if job["pause_supported"] and raw.with_suffix(".ndjson.checkpoint").is_file():
-            check_pause(base["page_delay"] if done < total else 0)
+        on_page(
+            done,
+            line,
+            raw.with_suffix(".ndjson.checkpoint"),
+            base["page_delay"] if done < total else 0,
+        )
 
     return progress

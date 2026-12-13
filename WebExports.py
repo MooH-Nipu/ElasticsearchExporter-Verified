@@ -1,7 +1,6 @@
 """Local web jobs. Query construction, paging, conversion and file filtering use the CLI libraries."""
 
 import errno
-import logging
 import os
 import secrets
 import threading
@@ -151,15 +150,7 @@ class Jobs:
         with self.lock:
             self._guard_session()
             if self.session is not None and self.session["source"] == "form":
-                closer = getattr(self.session["client"], "close", None)
-                if callable(closer):
-                    try:
-                        closer()
-                    except Exception as exc:
-                        logging.warning(
-                            "Elasticsearch client close failed (%s).",
-                            type(exc).__name__,
-                        )
+                config.close_client(self.session["client"])
             self.session = None
             self.previews.clear()
             return {"connected": False}
@@ -197,11 +188,7 @@ class Jobs:
             s, folder, counts = prepare_export(self.settings, self.es(), data)
             s["web_root"] = self.root
             paths = [
-                str(
-                    export_directory(
-                        self.root, folder, self.session, index, s, create=False
-                    )
-                )
+                str(export_directory(folder, self.session, index, s))
                 for index in counts
             ]
             token = secrets.token_urlsafe(18)
@@ -294,44 +281,45 @@ class Jobs:
             ):
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
-            if ident not in self.pending or job["state"] not in (
-                "running",
-                "pausing",
-                "paused",
-            ):
+            pending_states = ("running", "pausing", "paused")
+            if ident not in self.pending or job["state"] not in pending_states:
                 raise InputError("This job has finished.")
             if not job["pause_supported"]:
                 raise InputError(job["pause_reason"])
-            base, _, counts, event, session = self.pending[ident]
+            event = self.pending[ident][3]
             if action == "pause" and job["state"] == "running":
                 event.set()
                 job["state"] = "pausing"
             elif action == "resume" and job["state"] == "pausing":
                 raise InputError("Wait for the current page to finish.")
             elif action == "resume" and job["state"] == "paused":
-                if not self.active.acquire(False):
-                    raise InputError("Another job is running.")
-                try:
-                    if self.session is not session or any(
-                        number_of(base["es"], n, base["query_filter"]) != c
-                        for n, c in counts.items()
-                    ):
-                        raise InputError("Cluster or match count changed.")
-                except BaseException as exc:
-                    self.pending.pop(ident)
-                    for row in job["rows"]:
-                        if row["state"] == "paused":
-                            row["state"] = "failed"
-                    message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
-                    job.update(state="failed", progress=message)
-                    self.active.release()
-                    if isinstance(exc, Exception):
-                        raise InputError(message) from exc
-                    raise
-                event.clear()
-                job["state"] = "running"
-                self._launch(ident)
+                self._resume(ident, job)
             return deepcopy(job)
+
+    def _resume(self, ident, job):
+        base, _, counts, event, session = self.pending[ident]
+        if not self.active.acquire(False):
+            raise InputError("Another job is running.")
+        try:
+            if self.session is not session or any(
+                number_of(base["es"], n, base["query_filter"]) != c
+                for n, c in counts.items()
+            ):
+                raise InputError("Cluster or match count changed.")
+        except BaseException as exc:
+            self.pending.pop(ident)
+            for row in job["rows"]:
+                if row["state"] == "paused":
+                    row["state"] = "failed"
+            message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
+            job.update(state="failed", progress=message)
+            self.active.release()
+            if isinstance(exc, Exception):
+                raise InputError(message) from exc
+            raise
+        event.clear()
+        job["state"] = "running"
+        self._launch(ident)
 
     def _export(self, ident):
         base, folder, counts, event, active = self.pending[ident]
@@ -344,34 +332,20 @@ class Jobs:
         try:
             for position, (index, matched) in enumerate(counts.items()):
                 with self.lock:
-                    rows = job["rows"]
-                    if len(rows) <= position:
-                        rows.append(
-                            dict(
-                                index=index,
-                                matched=matched,
-                                exported=0,
-                                state="pending",
-                            )
-                        )
-                    row = rows[position]
-                    if row["state"] not in ("paused", "pending"):
-                        continue
-                    row["state"] = "running"
-                    check_pause()
-                    job["progress"] = "Checking " + index
+                    row = self._begin_row(job, position, (index, matched), check_pause)
+                if row is None:
+                    continue
 
-                directory = export_directory(
-                    base["web_root"], folder, active, index, base
-                )
-                progress = page_monitor(
-                    directory, base, job, row, self.lock, check_pause
-                )
+                directory = export_directory(folder, active, index, base)
+                if not base["web_root"].is_dir():
+                    raise InputError("Output folder unavailable.")
+                directory.mkdir(parents=True, exist_ok=True)
+                publish = self._page_updates(job, row, check_pause)
                 s = dict(
                     base,
                     index_name=index,
                     fullpath=str(directory),
-                    on_progress=progress,
+                    on_progress=page_monitor(directory, base, matched, publish),
                     before_conversion=check_space,
                     page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
@@ -379,8 +353,7 @@ class Jobs:
                     exported, state, artifacts = finish_export(s, directory, matched)
                 with self.lock:
                     row.update(exported=exported, state=state)
-                    for artifact in artifacts:
-                        self.remember(ident, artifact, index)
+                    self._remember_artifacts(ident, index, artifacts)
             with self.lock:
                 job["state"] = (
                     "mismatch"
@@ -409,6 +382,33 @@ class Jobs:
             self.pending.pop(ident)
             self.active.release()
 
+    def _page_updates(self, job, row, check_pause):
+        def publish(done, line, checkpoint, delay):
+            with self.lock:
+                row["exported"], job["progress"] = done, line
+            if job["pause_supported"] and checkpoint.is_file():
+                check_pause(delay)
+
+        return publish
+
+    def _remember_artifacts(self, ident, index, artifacts):
+        for artifact in artifacts:
+            self.remember(ident, artifact, index)
+
+    @staticmethod
+    def _begin_row(job, position, item, check_pause):
+        index, matched = item
+        rows = job["rows"]
+        if len(rows) <= position:
+            rows.append(dict(index=index, matched=matched, exported=0, state="pending"))
+        row = rows[position]
+        if row["state"] not in ("paused", "pending"):
+            return None
+        row["state"] = "running"
+        check_pause()
+        job["progress"] = "Checking " + index
+        return row
+
     def history(self):
         with self.lock:
             return deepcopy(list(reversed(self.jobs.values())))
@@ -425,7 +425,7 @@ class Jobs:
                 raise InputError("Another job is running.")
         try:
             output, scanned, kept = filter_output(
-                self.root, source, stream, length, data
+                self.root, source, (stream, length), data
             )
             with self.lock:
                 ident = self._job(output.stem)
