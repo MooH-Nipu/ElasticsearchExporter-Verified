@@ -41,7 +41,7 @@
   <section class="panel" id="query" role="tabpanel" aria-labelledby="tab-query">
     <div class="head"><div><p class="eyebrow">Elasticsearch</p><h2>Export documents</h2></div>
       <p>Choose an index, narrow the query, then count matches before anything is written.</p></div>
-    <form id="export">
+    <form id="export" novalidate>
       <fieldset><legend>1 · Index &amp; fields</legend>
         <div class="row"><label for="index">Available indices<select id="index" required><option value="">Choose an index…</option><option value=":custom">Custom index or wildcard…</option></select></label><button type="button" id="refreshIndices">Refresh indices</button></div>
         <label id="customIndexLabel" for="customIndex" hidden>Index or wildcard<input id="customIndex" placeholder="logs-*" maxlength="253" autocomplete="off"></label>
@@ -88,13 +88,13 @@
           <label class="check"><input type="checkbox" id="resume">Resume interrupted time-series exports</label>
         </details>
       </fieldset>
-      <div class="actions"><button class="primary" id="preview" type="submit">Count matches</button></div>
+      <div class="actions"><button class="primary" id="preview" type="submit">Count matches</button><button type="button" id="run" disabled>Start export</button></div>
+      <p class="statusline">Count only checks matches. Start export writes files after a successful count. Pause / Resume is available in Results for resumable time-series exports.</p>
     </form>
     <p class="statusline" id="queryStatus" role="status"></p>
     <section id="review" hidden aria-live="polite">
       <h3>Review before export</h3><strong id="count"></strong><p class="written">Nothing has been written yet.</p><ul id="breakdown"></ul>
       <details><summary>Elasticsearch query</summary><pre id="dsl"></pre></details>
-      <div class="actions"><button type="button" class="primary" id="run">Confirm export</button></div>
     </section>
   </section>
 

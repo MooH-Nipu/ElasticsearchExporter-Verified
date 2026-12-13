@@ -93,6 +93,9 @@ padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--pan
 #jobList{display:grid;gap:10px}
 .entry{padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
 .entry[data-state="running"]{border-color:rgba(90,200,255,.4)}
+.entry[data-state="pausing"],.entry[data-state="paused"]{border-color:var(--amber)}
+.entry>button{margin:6px 0}
+.entry>p:not(.progress){color:var(--muted);font-size:12px}
 .entry[data-state="complete"]{border-color:rgba(56,224,165,.35)}
 .entry[data-state="mismatch"],.entry[data-state="failed"]{border-color:rgba(255,107,122,.5)}
 .entry h3{font-size:13px;margin-bottom:6px}

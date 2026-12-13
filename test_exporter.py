@@ -450,6 +450,19 @@ class QueryConfigTests(unittest.TestCase):
             ElasticExporterCLI.index_choices(indexes),
         )
 
+    def test_index_choices_preserve_dynamic_family_names(self):
+        indexes = ['aria-archives-213123', 'aria-archives-213124', 'aria-waf-2026.12.12',
+            'aria-waf-2026.12.13', 'f5-bigip-2026-12-12', 'f5-bigip-2026-12-13',
+            'rollover-000001', 'rollover-000002', 'custom-east', 'custom-west', 'standalone']
+        self.assertEqual(ElasticExporterCLI.index_choices(indexes),
+            ['aria-archives-*', 'aria-waf-*', 'f5-bigip-*', 'rollover-*',
+             'custom-east', 'custom-west', 'standalone'])
+
+    def test_index_choices_do_not_narrow_a_wildcard_over_singleton(self):
+        self.assertEqual(ElasticExporterCLI.index_choices(['logs-1', 'logs-2', 'logs-static']),
+            ['logs-*'])
+        self.assertEqual(ElasticExporterCLI.index_choices(['service-1', 'service-1']), ['service-1'])
+
     def test_select_index_returns_selected_group(self):
         es = Mock()
         es.cat.indices.return_value = [
