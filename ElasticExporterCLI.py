@@ -28,6 +28,7 @@ Options:
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 from docopt import docopt
@@ -41,14 +42,17 @@ import ElasticExporterSettings
 
 
 def index_choices(indexes):
+    indexes = sorted(set(indexes))
     groups = {}
+    # ponytail: group trailing numeric/date rollovers; arbitrary names stay exact (custom wildcard is available).
     for index in indexes:
-        prefix, separator, _ = index.partition("-")
-        if separator:
+        prefix = re.sub(r"-[0-9][0-9._-]*$", "", index)
+        if prefix != index and prefix:
             groups.setdefault(prefix + "-*", []).append(index)
     grouped = sorted(group for group, members in groups.items() if len(members) > 1)
-    grouped_members = {member for group in grouped for member in groups[group]}
-    singletons = sorted(index for index in indexes if index not in grouped_members)
+    singletons = [
+        index for index in indexes if not any(index.startswith(g[:-1]) for g in grouped)
+    ]
     return grouped + singletons
 
 
