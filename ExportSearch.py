@@ -219,7 +219,7 @@ def _ClosePit(es, pit):
     """Best-effort close: never let cleanup replace the failure that caused it."""
     try:
         es.close_point_in_time(body={"id": pit["id"]})
-    except Exception as error:  # noqa: BLE001 - expiry is the documented fallback
+    except Exception as error:  # Expiry remains the cleanup fallback.
         warn("Could not close PIT: %s" % error)
 
 
