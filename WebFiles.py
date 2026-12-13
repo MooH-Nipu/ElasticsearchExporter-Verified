@@ -124,6 +124,8 @@ def finish_export(settings, directory, matched):
         return exported, "mismatch", []
     if not cached:
         if saved != output:
+            if settings.get("before_conversion"):
+                settings["before_conversion"](directory, 2 * raw.stat().st_size)
             fields = settings["export_fields"]
             if exported:
                 engine.convertCSV(
@@ -197,7 +199,7 @@ def save_upload(path, stream, length):
             length -= len(block)
 
 
-def export_directory(root, folder, session, index, base):
+def export_directory(root, folder, session, index, base, *, create=True):
     # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
     signature = [
         session.get("url", ""),
@@ -216,7 +218,10 @@ def export_directory(root, folder, session, index, base):
         json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()
     ).hexdigest()[:20]
     directory = inside(root, "web", folder, base["output_name"], fingerprint)
-    directory.mkdir(parents=True, exist_ok=True)
+    if create:
+        if not root.is_dir():
+            raise InputError("Output folder unavailable.")
+        directory.mkdir(parents=True, exist_ok=True)
     return directory
 
 
