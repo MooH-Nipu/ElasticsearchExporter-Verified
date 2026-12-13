@@ -11,6 +11,54 @@ from unittest.mock import Mock, patch
 
 from ElasticExporterSettings import LoadSettings
 from WebExports import InputError, Jobs, filename, index_name, inside, output_lock
+from WebQuery import compile_query
+from ElasticExporterCLI import to_utc
+
+CAPS = {name: {kind: {'searchable': True}} for name, kind in {
+    '@timestamp': 'date', 'event.created': 'date_nanos', 'waf.scr': 'ip', 'waf.desti': 'ip',
+    'message': 'text', 'agent.name': 'text', 'agent.name.keyword': 'keyword', 'status': 'integer',
+}.items()}
+
+
+class QueryTests(unittest.TestCase):
+    def test_boolean_precedence_groups_and_negation(self):
+        a, b, c = ({'term': {'status': str(n)}} for n in range(3))
+        self.assertEqual(compile_query('status:0 or status:1 AND NOT status:2', CAPS),
+            {'bool': {'should': [a, {'bool': {'filter': [b, {'bool': {'must_not': [c]}}]}}], 'minimum_should_match': 1}})
+        self.assertEqual(compile_query('(status:0 OR status:1) and status:2', CAPS),
+            {'bool': {'filter': [{'bool': {'should': [a, b], 'minimum_should_match': 1}}, c]}})
+
+    def test_quotes_wildcards_existence_and_keyword_resolution(self):
+        cases = {
+            'agent.name:edge-*': {'wildcard': {'agent.name.keyword': 'edge-*'}},
+            'agent.name:"edge-*"': {'term': {'agent.name.keyword': 'edge-*'}},
+            'message:"bad request"': {'match_phrase': {'message': 'bad request'}},
+            'message:"literal*"': {'match_phrase': {'message': 'literal*'}},
+            'waf.scr:*': {'exists': {'field': 'waf.scr'}},
+            'message:"AND"': {'match_phrase': {'message': 'AND'}},
+            r'message:"a \"quote\" and \\ slash"': {'match_phrase': {'message': 'a "quote" and \\ slash'}},
+        }
+        for expression, expected in cases.items():
+            with self.subTest(expression=expression):
+                self.assertEqual(compile_query(expression, CAPS), expected)
+        self.assertIsNone(compile_query(' \n ', CAPS))
+
+    def test_unsupported_or_malformed_queries_fail_closed(self):
+        for expression in ('message:', 'message:"', 'message:a status:1', 'message:a AND',
+                           'message:a OR OR status:1', '()', '(message:a', 'message:a)',
+                           'message:a : b', 'message:""', 'message:a>=1', 'status:[1 TO 3]',
+                           'message:/regex/', r'message:a\\q', 'waf.src:1', 'status:1*',
+                           'message:a\x00', 'NOT ' * 25 + 'status:1', 'x' * 8193,
+                           ' AND '.join(['status:1'] * 200)):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                compile_query(expression, CAPS)
+        for expression in (None, [], 3):
+            with self.subTest(expression=expression), self.assertRaises(ValueError):
+                compile_query(expression, CAPS)
+
+    def test_utc_conversion_keeps_subsecond_end_bounds(self):
+        self.assertEqual(to_utc('2026-12-12T23:59:59.999'), '2026-12-12T16:59:59.999000Z')
+        self.assertEqual(to_utc('2026-12-12T23:59:59Z'), '2026-12-12T23:59:59Z')
 
 
 class WebTests(unittest.TestCase):
@@ -22,6 +70,7 @@ class WebTests(unittest.TestCase):
             settings = LoadSettings(os.devnull, connect=False)
         self.es = Mock()
         self.es.count.return_value = {'count': 1}
+        self.es.field_caps.return_value = {'fields': CAPS}
         self.es.open_point_in_time.return_value = {'id': 'old'}
         self.es.search.return_value = {'pit_id': 'new', 'timed_out': False, '_shards': {'failed': 0},
             'hits': {'total': 1, 'hits': [{'_id': 'r', '_index': 'logs-1', '_source': {'message': 'a,b'},
@@ -37,6 +86,34 @@ class WebTests(unittest.TestCase):
         with self.assertRaises(InputError):
             self.jobs.start(preview['token'])
         return next(job for job in self.jobs.history() if job['id'] == ident)
+
+    def test_query_compiles_user_example_and_combines_time_and_filters(self):
+        preview = self.jobs.preview({'index': 'logs-*',
+            'query': 'waf.scr: "192.168.31.1" and waf.desti:"192.168.31.2"',
+            'start': '2026-12-12T00:00', 'end': '2026-12-12T23:59:59.999',
+            'exclude': ['agent.name=health'], 'advanced': {'timestamp': '@timestamp'}})
+        clauses = preview['query']['bool']
+        self.assertEqual(clauses['filter'][0], {'bool': {'filter': [
+            {'term': {'waf.scr': '192.168.31.1'}}, {'term': {'waf.desti': '192.168.31.2'}}]}})
+        self.assertEqual(clauses['filter'][1], {'range': {'@timestamp': {
+            'gte': '2026-12-11T17:00:00Z', 'lte': '2026-12-12T16:59:59.999000Z'}}})
+        self.assertEqual(clauses['must_not'], [{'term': {'agent.name.keyword': 'health'}}])
+        self.assertEqual(self.es.count.call_args.kwargs['query'], preview['query'])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_unknown_query_or_timestamp_field_never_reaches_count(self):
+        for options in ({'query': 'waf.src: "192.168.31.1"'}, {'query': ['message:a']},
+                        {'start': '2026-12-12', 'end': '2026-12-13', 'advanced': {'timestamp': 'message'}}):
+            with self.subTest(options=options), self.assertRaises(InputError):
+                self.jobs.preview(dict(index='logs-*', **options))
+        self.es.count.assert_not_called()
+
+    def test_expression_requires_metadata_but_blank_query_still_works(self):
+        self.es.field_caps.side_effect = RuntimeError('forbidden')
+        with self.assertRaisesRegex(InputError, 'metadata access'):
+            self.jobs.preview({'index': 'logs-*', 'query': 'message:a'})
+        self.es.count.assert_not_called()
+        self.assertEqual(self.jobs.preview({'index': 'logs-*', 'query': ''})['total'], 1)
 
     def test_preview_does_not_write_or_open_pit(self):
         self.assertEqual(self.jobs.preview({'index': 'logs-*'})['total'], 1)

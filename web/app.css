@@ -45,15 +45,17 @@ background:linear-gradient(180deg,rgba(90,200,255,.05),transparent 42%),var(--pa
 .gate-card .lede{color:var(--muted);margin-bottom:18px}
 .gate-card .note{margin:16px 0 0;color:var(--muted);font:12px/1.65 var(--sans)}
 form{margin:0}
-fieldset{min-width:0;margin:0;padding:0;border:0}
+fieldset{min-width:0;margin:0 0 22px;padding:0 0 18px;border:0;border-bottom:1px solid var(--line)}
 legend{padding:0;margin:0 0 12px;font:700 11px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--faint)}
 label{display:block;margin:0 0 12px;font-size:12px;font-weight:600;color:var(--muted)}
 label>small{display:block;margin-top:2px;font-weight:400}
-input,select,button{font:inherit;min-height:38px;border:1px solid var(--line2);border-radius:8px;
+input,select,textarea,button{font:inherit;min-height:38px;border:1px solid var(--line2);border-radius:8px;
 background:var(--panel2);color:var(--fg);padding:8px 11px;max-width:100%}
-input,select{display:block;width:100%;margin-top:5px}
-input::placeholder{color:var(--faint)}
-input:focus,select:focus{border-color:var(--accent)}
+input,select,textarea{display:block;width:100%;margin-top:5px;min-width:0}
+textarea{resize:vertical;font:12px/1.6 var(--mono)}
+#queryHelp{margin:0 0 16px;max-width:78ch}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 button{cursor:pointer;font-weight:600;background:var(--panel);white-space:nowrap}
 button:hover:not(:disabled){border-color:var(--accent);color:var(--fg)}
 button.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
@@ -66,7 +68,8 @@ button:active:not(:disabled){transform:scale(.985)}
 .grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 14px}
 .row{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap}
 .row>*{min-width:0}
-.row input{flex:1 1 12rem}
+.row label{flex:1 1 15rem;margin-bottom:0}
+.row button{margin-bottom:0}
 .inline{display:flex;align-items:center;gap:8px;font-weight:600}
 .inline select{width:auto;margin:0}
 .check{display:flex;align-items:center;gap:9px;margin:10px 0;font-weight:500;color:var(--fg)}

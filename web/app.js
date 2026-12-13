@@ -4,7 +4,9 @@ const text = (id, value) => { $(id).textContent = value; };
 const el = (tag, value) => Object.assign(document.createElement(tag), {textContent: value});
 const number = n => n.toLocaleString();
 const numeric = ['page_size', 'page_delay', 'request_timeout', 'local_utc_offset', 'export_utc_offset'];
-let token = '', previewToken = '', revision = 0, fieldRequest = 0, catalog = [], jobSnapshot = '', pollTimer;
+let token = '', previewToken = '', revision = 0, fieldRequest = 0, indexRequest = 0, catalog = [], jobSnapshot = '', pollTimer, fieldTimer;
+let defaultTimestamp = '@timestamp', defaultTimeSeries = true;
+const selectedIndex = () => ($('index').value === ':custom' ? $('customIndex').value : $('index').value).trim();
 
 async function api(path, body, upload = false) {
   // credentials: 'same-origin' keeps the LAN key cookie on API calls, not just page loads.
@@ -26,6 +28,9 @@ function setSession(session) {
   $('disconnect').hidden = !connected;
   $('gate').hidden = connected;
   $('workspace').hidden = !connected;
+  if (!connected) {
+    indexRequest++; historyRequest++; clearTimeout(pollTimer); clearTimeout(fieldTimer); resetFields(); invalidate();
+  }
 }
 function invalidate() {
   revision++;
@@ -60,8 +65,11 @@ function showFields() {
   for (const {name, type} of matches.slice(0, 100)) {
     const li = el('li', '');
     li.append(el('span', `${name} · ${type}`));
-    const use = el('button', 'Filter'); use.type = 'button'; use.setAttribute('aria-label', `Filter on ${name}`);
-    use.onclick = () => addFilter(name);
+    const use = el('button', 'Query'); use.type = 'button'; use.setAttribute('aria-label', `Query on ${name}`);
+    use.onclick = () => {
+      const input = $('expression'); input.value += `${input.value.trim() ? ' AND ' : ''}${name}: ""`;
+      input.focus(); input.setSelectionRange(input.value.length - 1, input.value.length - 1); invalidate();
+    };
     const pick = el('button', 'Export field'); pick.type = 'button'; pick.setAttribute('aria-label', `Add ${name} to output`);
     pick.onclick = () => {
       const paths = new Set($('paths').value.split(',').map(s => s.trim()).filter(Boolean));
@@ -74,23 +82,81 @@ function showFields() {
   text('fieldStatus', `${number(matches.length)} matching field${matches.length === 1 ? '' : 's'}${matches.length > rows.length ? '; showing the first 100. Type to narrow the list.' : '.'}`);
 }
 async function loadFields() {
-  const index = $('index').value.trim();
-  if (!index) { $('index').reportValidity(); return; }
-  const seq = ++fieldRequest;
+  const index = selectedIndex();
+  if (!index) return;
+  const previous = $('timestamp').value || defaultTimestamp;
+  resetFields(); const seq = fieldRequest;
   $('dictionary').open = true; text('fieldStatus', 'Loading searchable fields…');
   try {
     const fields = await api('/api/fields?' + new URLSearchParams({index}));
     if (seq !== fieldRequest) return;
     catalog = fields; $('fieldChoices').replaceChildren(...fields.slice(0, 2000).map(x => new Option(x.name, x.name)));
-    showFields();
-  } catch (e) { if (seq === fieldRequest) text('fieldStatus', e.message); }
+    const dates = fields.filter(x => x.type.split(', ').some(t => ['date', 'date_nanos'].includes(t))).map(x => x.name);
+    $('timestamp').replaceChildren(...(dates.length ? dates.map(n => new Option(n, n)) : [new Option('No mapped date fields', '')]));
+    if (dates.includes(previous)) $('timestamp').value = previous;
+    $('timestamp').disabled = !dates.length;
+    $('TimeSeries').checked = dates.length > 0 && defaultTimeSeries; $('resume').disabled = !$('TimeSeries').checked;
+    syncTime(); showFields(); invalidate();
+  } catch (e) { if (seq === fieldRequest) { text('fieldStatus', e.message); syncTime(); } }
+}
+function resetFields() {
+  fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
+  $('timestamp').replaceChildren(new Option('Choose an index to load date fields', '')); $('timestamp').disabled = true;
+  text('fieldStatus', 'Choose an index to load its fields automatically.');
+}
+function indexChanged() {
+  clearTimeout(fieldTimer); resetFields(); invalidate();
+  const custom = $('index').value === ':custom';
+  $('customIndexLabel').hidden = !custom; $('customIndex').required = custom;
+  if (selectedIndex()) loadFields();
+}
+async function loadIndices(preferred = selectedIndex()) {
+  const seq = ++indexRequest; $('refreshIndices').disabled = true; text('discovery', 'Looking up indices…');
+  try {
+    const names = await api('/api/indices'); if (seq !== indexRequest) return;
+    $('index').replaceChildren(new Option('Choose an index…', ''), ...names.map(n => new Option(n, n)), new Option('Custom index or wildcard…', ':custom'));
+    if (preferred) {
+      $('index').value = names.includes(preferred) ? preferred : ':custom';
+      if (!names.includes(preferred)) $('customIndex').value = preferred;
+    }
+    text('discovery', names.length ? `${number(names.length)} indices / patterns available. Fields load when you choose one.` : 'No indices listed. Try a custom index if your account has read access.');
+    indexChanged();
+  } catch (err) {
+    if (seq !== indexRequest) return;
+    $('index').replaceChildren(new Option('Choose an index…', ''), new Option('Custom index or wildcard…', ':custom'));
+    if (preferred) { $('index').value = ':custom'; $('customIndex').value = preferred; }
+    indexChanged(); text('discovery', `${err.message} You can still enter a custom index or retry discovery.`);
+  } finally { if (seq === indexRequest) $('refreshIndices').disabled = false; }
+}
+function syncTime() {
+  const custom = $('timePreset').value === 'custom';
+  $('timeBounds').hidden = !custom;
+  $('start').required = $('end').required = custom;
+  $('timestamp').required = $('timePreset').value !== 'all';
+  $('end').setCustomValidity('');
+}
+function timeRange() {
+  const preset = $('timePreset').value;
+  if (preset === 'all') return ['', ''];
+  if (preset === 'custom') {
+    const start = $('start').value, end = $('end').value;
+    if (!start || !end || Date.parse(start + 'Z') > Date.parse(end + 'Z')) throw Error('Choose both dates; start must not be later than end.');
+    return [start, end];
+  }
+  // Wall-clock values in configured input offset, not the computer/browser timezone.
+  let end = Date.now() + Number($('local_utc_offset').value) * 3600000, start;
+  const midnight = Date.parse(new Date(end).toISOString().slice(0, 10) + 'T00:00:00.000Z');
+  if (preset === 'today') start = midnight;
+  else if (preset === 'yesterday') { start = midnight - 86400000; end = midnight - 1; }
+  else start = end - {'15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000}[preset];
+  return [start, end].map(t => new Date(t).toISOString().slice(0, -1));
 }
 function syncShape() {
   const hidden = $('shape').value !== 'selected'; $('pathsLabel').hidden = hidden; $('paths').required = !hidden;
 }
 function syncZone() {
   const val = $('local_utc_offset').value;
-  text('zone', `Times without an offset use UTC${Number(val) >= 0 ? '+' : ''}${val}. Use both bounds or neither; explicit offsets and Z are respected.`);
+  text('zone', `Dates use UTC${Number(val) >= 0 ? '+' : ''}${val}, not your browser timezone. Relative ranges end when you count matches; review fixes that window for export.`);
 }
 function query() {
   const advanced = {TimeSeries: $('TimeSeries').checked, resume: $('resume').checked};
@@ -101,7 +167,9 @@ function query() {
     const [field, value] = row.querySelectorAll('input');
     (row.querySelector('select').value === 'include' ? include : exclude).push(`${field.value.trim()}=${value.value.trim()}`);
   }
-  return {index: $('index').value.trim(), include, exclude, logic: $('logic').value, start: $('start').value, end: $('end').value,
+  const [start, end] = timeRange();
+  if (start && !$('timestamp').value) throw Error('Choose an index with a mapped date field, or select All dates.');
+  return {index: selectedIndex(), query: $('expression').value.trim(), include, exclude, logic: $('logic').value, start, end,
     fields: {all: 'all', selected: $('paths').value, hit: null}[$('shape').value], format: $('format').value,
     name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
     exact_source: $('exactSource').checked, advanced};
@@ -131,7 +199,7 @@ async function refreshJobs() {
     const busy = jobs.some(j => j.state === 'running');
     text('jobStatus', busy ? 'Export in progress…' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
     if (busy) pollTimer = setTimeout(refreshJobs, 650);
-  } catch (err) {
+  } catch {
     if (seq !== historyRequest) return; text('jobStatus', 'Cannot read job status. Reconnecting…'); pollTimer = setTimeout(refreshJobs, 3500);
   }
 }
@@ -139,16 +207,12 @@ function syncSource() { const upload = !$('source').value; $('uploadLabel').hidd
 async function enterWorkspace(session) {
   setSession(session);
   const cfg = await api('/api/config'); token = cfg.token; const d = cfg.defaults;
-  for (const k of [...numeric, 'timestamp', 'pit_keepalive']) $(k).value = d[k];
-  $('index').value = d.index_name || ''; $('name').value = d.output_name || ''; $('format').value = d.output_format;
+  for (const k of [...numeric, 'pit_keepalive']) $(k).value = d[k];
+  defaultTimestamp = d.timestamp; defaultTimeSeries = d.TimeSeries; $('name').value = d.output_name || ''; $('format').value = d.output_format;
   for (const k of ['resume', 'TimeSeries']) $(k).checked = d[k]; $('resume').disabled = !d.TimeSeries;
-  syncZone(); syncShape(); syncSource(); $('preview').disabled = $('postFilter').querySelector('button').disabled = false;
+  syncZone(); syncShape(); syncSource(); syncTime(); $('preview').disabled = $('postFilter').querySelector('button').disabled = false;
   refreshJobs();
-  text('discovery', 'Looking up indices…');
-  try {
-    const names = await api('/api/indices'); $('choices').replaceChildren(...names.map(n => new Option(n, n)));
-    text('discovery', names.length ? 'Pick a suggestion or type an index or wildcard.' : 'No indices listed. You can still type an index or wildcard.');
-  } catch { text('discovery', 'Index discovery unavailable. Type an index if you have read access, or filter an existing file.'); }
+  await loadIndices(d.index_name || '');
 }
 $('connectForm').onsubmit = async e => {
   e.preventDefault(); $('connect').disabled = true; text('connectStatus', 'Testing the cluster…');
@@ -167,10 +231,13 @@ $('disconnect').onclick = async () => {
 };
 for (const name of ['query', 'jobs', 'files']) $('tab-' + name).onclick = () => selectTab(name);
 $('browse').onclick = loadFields;
-$('index').oninput = () => {
-  fieldRequest++; catalog = []; $('dictionaryList').replaceChildren(); $('fieldChoices').replaceChildren();
-  text('fieldStatus', 'Choose Show fields to load this index.');
+$('index').onchange = indexChanged;
+$('refreshIndices').onclick = () => loadIndices(selectedIndex());
+$('customIndex').oninput = () => {
+  resetFields(); clearTimeout(fieldTimer); fieldTimer = setTimeout(loadFields, 400);
 };
+$('timePreset').onchange = syncTime;
+for (const id of ['start', 'end']) $(id).oninput = () => { $('end').setCustomValidity(''); };
 $('findField').oninput = showFields;
 $('addFilter').onclick = () => addFilter();
 $('shape').onchange = syncShape;

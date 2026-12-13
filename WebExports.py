@@ -20,6 +20,7 @@ import ElasticExporter as engine
 import ElasticExporterCLI as cli
 import ElasticExporterSettings as config
 import FilterExport
+from WebQuery import compile_query
 
 
 class InputError(ValueError):
@@ -232,6 +233,18 @@ class Jobs:
     try:
       if start and end and cli.to_utc(start,s['local_utc_offset']) > cli.to_utc(end,s['local_utc_offset']):
         raise InputError('Start must not be later than end.')
+      expression = short(data.get('query', ''), 8192)
+      if expression or start or end:
+        try:
+          caps = cli.searchable_field_capabilities(s['es'], index)
+        except Exception as exc:
+          raise InputError('Cannot validate query or timestamp fields. Check field metadata access for this index.') from exc
+        if start or end:
+          if not set(caps.get(s['timestamp'], {})) & {'date', 'date_nanos'}:
+            raise InputError('Choose a mapped date field for the time range: ' + s['timestamp'])
+        clause = compile_query(expression, caps)
+        if clause is not None:
+          s['query_filter']['bool']['filter'] = [clause]
       cli.apply_cli_query_options(s, opts, interactive=False)
       cli.apply_cli_output_options(s, opts)
       exact = data.get('exact_source', False)

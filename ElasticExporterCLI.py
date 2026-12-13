@@ -304,7 +304,7 @@ def to_utc(value, utc_offset=7):
   parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
   if parsed.tzinfo is None:
     parsed = parsed.replace(tzinfo=timezone(timedelta(hours=utc_offset)))
-  return parsed.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+  return parsed.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
 def add_time_range(query, start, end, timestamp='@timestamp', utc_offset=7):
