@@ -228,15 +228,17 @@ function jobCard(job) {
   const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
   card.append(el('h3', `${job.label} · ${job.state}`));
   if (job.progress) card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
-  if (['running', 'pausing', 'paused'].includes(job.state)) {
-    const button = el('button', job.state === 'paused' ? 'Resume export' : job.state === 'pausing' ? 'Pausing…' : 'Pause export');
-    button.type = 'button'; button.dataset.job = job.id; button.disabled = job.state === 'pausing' || !job.pause_supported;
+  const interrupted = job.state === 'failed' && job.can_resume === true;
+  const resumable = job.state === 'paused' || interrupted;
+  if (['running', 'pausing', 'paused'].includes(job.state) || interrupted) {
+    const button = el('button', resumable ? 'Resume export' : job.state === 'pausing' ? 'Pausing…' : 'Pause export');
+    button.type = 'button'; button.dataset.job = job.id; button.disabled = job.state === 'pausing' || (!interrupted && !job.pause_supported);
     button.onclick = async () => {
       button.disabled = true;
-      try { await api('/api/control', {id: job.id, action: job.state === 'paused' ? 'resume' : 'pause'}); await refreshJobs(); }
+      try { await api('/api/control', {id: job.id, action: resumable ? 'resume' : 'pause'}); await refreshJobs(); }
       catch (err) { await refreshJobs(); text('jobStatus', err.message); button.disabled = false; }
     };
-    card.append(button, el('p', job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
+    card.append(button, el('p', interrupted ? 'Export interrupted. Resume continues this job from its saved checkpoint.' : job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
   }
   for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
   for (const path of job.paths || []) card.append(pathRow(path));
