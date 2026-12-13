@@ -12,6 +12,34 @@ import ElasticExporterCLI
 import ElasticExporterSettings
 
 
+class ExportFailureTests(unittest.TestCase):
+    def test_incomplete_group_list_returns_available_buckets(self):
+        es = Mock()
+        es.search.return_value = {
+            "timed_out": False,
+            "aggregations": {
+                "host": {
+                    "sum_other_doc_count": 2,
+                    "buckets": [{"key": "alpha", "doc_count": 3}],
+                }
+            },
+        }
+        settings = {"field_name": "host", "query_filter": {"match_all": {}}}
+        self.assertEqual(
+            {"alpha": 3}, ElasticExporter.GetListGroups(es, "logs", settings)
+        )
+
+    def test_checksum_io_error_raises_instead_of_exiting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(OSError):
+                ElasticExporter.CalcChecksum(os.path.join(folder, "missing.ndjson"))
+
+    def test_checksum_interrupt_propagates(self):
+        with patch("ExportArtifacts.open", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            ElasticExporter.CalcChecksum("partial.ndjson")
+
+
 class QueryConfigTests(unittest.TestCase):
     def test_parse_filter_specs_preserves_equals_in_value(self):
         self.assertEqual(

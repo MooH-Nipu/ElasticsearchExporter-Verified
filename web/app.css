@@ -128,3 +128,9 @@ font:11.5px/1.6 var(--mono);overflow:auto;max-height:320px}
 .actions .primary{width:100%}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.artifactPath, #plannedRoot, #rootStatus, .entry span { overflow-wrap: anywhere; }
+.artifactPath, .deviceCopy { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:start; margin-top:10px; }
+.artifactPath code, .deviceCopy span { min-width:0; overflow-wrap:anywhere; }
+.artifactPath span, .deviceCopy span { grid-column:1/-1; }
+.deviceCopy button { justify-self:start; }
+@media(max-width:720px){.artifactPath{grid-template-columns:minmax(0,1fr)}.artifactPath button{justify-self:start}}
