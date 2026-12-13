@@ -8,9 +8,7 @@ from pathlib import Path
 
 from WebFiles import InputError, inside
 
-RECOVERY = (
-    "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
-)
+RECOVERY = "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
 
 
 def validate_root(value):
@@ -26,7 +24,9 @@ def validate_root(value):
 
 
 def persist_root(sidecar, root):
-    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=sidecar.parent, delete=False)
+    file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=sidecar.parent, delete=False
+    )
     stage = Path(file.name)
     try:
         with file:
@@ -40,7 +40,9 @@ def persist_root(sidecar, root):
 
 def load_root(settings):
     default = Path(settings["backup_folder"]).resolve()
-    sidecar = Path(settings.get("web_settings_path", Path(__file__).with_name("web-settings.json")))
+    sidecar = Path(
+        settings.get("web_settings_path", Path(__file__).with_name("web-settings.json"))
+    )
     try:
         with sidecar.open(encoding="utf-8") as file:
             value = json.load(file)["output_root"]
@@ -53,7 +55,11 @@ def load_root(settings):
             return default, sidecar, ""
     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
         pass
-    return default, sidecar, "Cannot use saved output settings. Choose a writable output folder."
+    return (
+        default,
+        sidecar,
+        "Cannot use saved output settings. Choose a writable output folder.",
+    )
 
 
 def select_root(value, sidecar):
@@ -65,7 +71,9 @@ def select_root(value, sidecar):
         shutil.disk_usage(root)
         persist_root(sidecar, root)
     except (OSError, RuntimeError) as exc:
-        raise InputError("Cannot access output folder or save output settings.") from exc
+        raise InputError(
+            "Cannot access output folder or save output settings."
+        ) from exc
     return root
 
 
@@ -78,10 +86,16 @@ def storage_state(root, warning):
             free = shutil.disk_usage(root).free
         except (OSError, RuntimeError, ValueError):
             warning = "Output folder unavailable. Choose a writable output folder."
-    return dict(output_root=str(root), output_free_bytes=free, output_warning=warning, output_ready=not warning)
+    return dict(
+        output_root=str(root),
+        output_free_bytes=free,
+        output_warning=warning,
+        output_ready=not warning,
+    )
 
 
 def identity(info):
+    # ponytail: stat validator assumes trusted local writers; use content-digest ETags for hostile filesystems.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
@@ -95,11 +109,15 @@ def checked_artifact(record, opened=None):
                 and path.is_file()
                 and info.st_nlink == 1
                 and identity(info) == expected
-                and (opened is None or opened.st_nlink == 1 and identity(opened) == expected)
+                and (
+                    opened is None
+                    or opened.st_nlink == 1
+                    and identity(opened) == expected
+                )
             ):
                 return path
-        except OSError:
-            pass
+        except OSError as exc:
+            raise InputError("File not available.") from exc
     raise InputError("File not available.")
 
 
@@ -108,7 +126,7 @@ def check_space(directory, remaining):
         raise InputError(RECOVERY)
 
 
-def page_monitor(directory, base, matched, job, row, lock, check_pause, check):
+def page_monitor(directory, base, job, row, lock, check_pause):
     raw = directory / (base["FileNameOther"] + ".ndjson")
     estimate = None
 
@@ -116,9 +134,12 @@ def page_monitor(directory, base, matched, job, row, lock, check_pause, check):
         nonlocal estimate
         written = raw.stat().st_size if raw.exists() else 0
         if estimate is None and done:
-            estimate = (written * matched + done - 1) // done
+            estimate = (written * row["matched"] + done - 1) // done
         projected = max(estimate or 0, written)
-        check(directory, projected - written + (2 * projected if base["export-csv"] else 0))
+        check_space(
+            directory,
+            projected - written + (2 * projected if base["export-csv"] else 0),
+        )
         if estimate is not None:
             line += f" · NDJSON estimate: {estimate:,} bytes (not guaranteed)"
         with lock:

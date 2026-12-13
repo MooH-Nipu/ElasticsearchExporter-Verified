@@ -33,13 +33,19 @@ def filename(value):
             *(f"LPT{i}" for i in range(1, 10)),
         }
     ):
-        raise InputError("Use a short file name without directory separators or reserved names.")
+        raise InputError(
+            "Use a short file name without directory separators or reserved names."
+        )
     return value
 
 
 def inside(root, *parts):
     path = root.joinpath(*parts)
-    if root not in path.parents or path.resolve() != path or any(p in (".", "..") for p in parts):
+    if (
+        root not in path.parents
+        or path.resolve() != path
+        or any(p in (".", "..") for p in parts)
+    ):
         raise InputError("Output is not a regular path beneath the export folder.")
     return path
 
@@ -55,7 +61,10 @@ def count(es, index, query):
 @contextmanager
 def output_lock(directory):
     # SQLite releases the OS lock after crashes on Windows too; no stale lock file can block resume.
-    if any(p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1 for p in directory.iterdir()):
+    if any(
+        p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1
+        for p in directory.iterdir()
+    ):
         raise InputError("Unsafe entry in output folder.")
     with closing(sqlite3.connect(directory / ".writer.sqlite", timeout=0)) as guard:
         try:
@@ -72,12 +81,19 @@ def finish_export(settings, directory, matched):
     check, manifest = directory / (name + ".checksums"), directory / "all.checksums"
     cached = manifest.is_file()
     if not cached:
-        if count(settings["es"], settings["index_name"], settings["query_filter"]) != matched:
+        if (
+            count(settings["es"], settings["index_name"], settings["query_filter"])
+            != matched
+        ):
             raise InputError("Match count changed. Count again before exporting.")
         # Convert only after export completes and its NDJSON checksum has been written.
-        engine.ExportIndex(settings["es"], dict(settings, **{"export-csv": False}), "none")
+        engine.ExportIndex(
+            settings["es"], dict(settings, **{"export-csv": False}), "none"
+        )
     if not check.is_file():
-        raise InputError("Export did not finish. Retry with the same options to resume.")
+        raise InputError(
+            "Export did not finish. Retry with the same options to resume."
+        )
     try:
         meta = json.loads(check.read_text(encoding="utf-8"))
         if cached and json.loads(manifest.read_text(encoding="utf-8")) != meta:
@@ -95,7 +111,9 @@ def finish_export(settings, directory, matched):
         ):
             raise ValueError("invalid artifact")
     except (KeyError, TypeError, ValueError, OSError) as exc:
-        raise InputError("Saved export failed its checksum check. Preserve it and choose a new output name.") from exc
+        raise InputError(
+            "Saved export failed its checksum check. Preserve it and choose a new output name."
+        ) from exc
     if (
         cached
         and record.get("matched", exported) != matched
@@ -110,7 +128,9 @@ def finish_export(settings, directory, matched):
                 settings["before_conversion"](directory, 2 * raw.stat().st_size)
             fields = settings["export_fields"]
             if exported:
-                engine.convertCSV(str(raw), event_keys=fields if isinstance(fields, list) else None)
+                engine.convertCSV(
+                    str(raw), event_keys=fields if isinstance(fields, list) else None
+                )
             else:
                 output.write_text("", encoding="utf-8")
             digest, size = engine.CalcChecksum(str(output))
@@ -123,12 +143,22 @@ def finish_export(settings, directory, matched):
             stage.replace(target)
         if output != raw and raw.is_file():
             raw.unlink()  # Both checksum files describe the finished CSV, not staging NDJSON.
-    state = "skipped" if cached else "source-filtered" if exported != matched else "verified"
+    state = (
+        "skipped"
+        if cached
+        else "source-filtered"
+        if exported != matched
+        else "verified"
+    )
     return exported, state, [output, check, manifest]
 
 
 def index_name(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[\w@.*?][\w@.*?+-]{0,252}", value) or value in (".", ".."):
+    if (
+        not isinstance(value, str)
+        or not re.fullmatch(r"[\w@.*?][\w@.*?+-]{0,252}", value)
+        or value in (".", "..")
+    ):
         raise InputError("Enter an index name or wildcard, not a path or URL.")
     return value
 
@@ -184,7 +214,9 @@ def export_directory(root, folder, session, index, base, *, create=True):
         base["TimeSeries"],
         base["export-csv"],
     ]
-    fingerprint = hashlib.sha256(json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()).hexdigest()[:20]
+    fingerprint = hashlib.sha256(
+        json.dumps(signature, sort_keys=True, ensure_ascii=True).encode()
+    ).hexdigest()[:20]
     directory = inside(root, "web", folder, base["output_name"], fingerprint)
     if create:
         if not root.is_dir():
@@ -198,7 +230,11 @@ def filter_output(root, source, stream, length, data):
     values = FilterExport.patterns([short(data.get("values", ""), 4096)])
     if not field:
         raise InputError("Enter a field to filter.")
-    suffix = source.suffix if source else Path(short(data.get("file", ""), 255)).suffix.lower()
+    suffix = (
+        source.suffix
+        if source
+        else Path(short(data.get("file", ""), 255)).suffix.lower()
+    )
     if suffix not in (".csv", ".ndjson", ".jsonl", ".json"):
         raise InputError("Choose a CSV or newline-delimited JSON file.")
     output_name = filename(data.get("name") or "filtered")
@@ -214,5 +250,7 @@ def filter_output(root, source, stream, length, data):
         try:
             scanned, kept = FilterExport.filter_file(source, output, field, values)
         except (ValueError, KeyError, AttributeError, TypeError) as exc:
-            raise InputError("Check file encoding, field name and record format.") from exc
+            raise InputError(
+                "Check file encoding, field name and record format."
+            ) from exc
     return output, scanned, kept
