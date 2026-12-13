@@ -101,6 +101,25 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.es.count.call_args.kwargs['query'], preview['query'])
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_time_ordering_handles_fractional_seconds_and_explicit_offsets(self):
+        self.assertEqual(self.jobs.preview({'index': 'logs-*', 'start': '2026-12-12T00:00:00',
+            'end': '2026-12-12T00:00:00.999'})['total'], 1)
+        with self.assertRaisesRegex(InputError, 'Start must not'):
+            self.jobs.preview({'index': 'logs-*', 'start': '2026-12-12T00:00:00.999',
+                'end': '2026-12-12T00:00:00'})
+
+    def test_exclusive_end_keeps_the_whole_date_nanos_day(self):
+        preview = self.jobs.preview({'index': 'logs-*', 'start': '2026-12-12T00:00',
+            'end': '2026-12-13T00:00', 'end_exclusive': True, 'advanced': {'timestamp': 'event.created'}})
+        bounds = next(c['range']['event.created'] for c in preview['query']['bool']['filter'] if 'range' in c)
+        self.assertEqual(bounds, {'gte': '2026-12-11T17:00:00Z', 'lt': '2026-12-12T17:00:00Z'})
+        from datetime import datetime
+        tail = datetime.fromisoformat('2026-12-12T16:59:59.999500+00:00')
+        self.assertLess(tail, datetime.fromisoformat(bounds['lt'].replace('Z', '+00:00')))
+        for options in ({'end_exclusive': True}, {'end_exclusive': 'true'}):
+            with self.subTest(options=options), self.assertRaises(InputError):
+                self.jobs.preview(dict(index='logs-*', **options))
+
     def test_unknown_query_or_timestamp_field_never_reaches_count(self):
         for options in ({'query': 'waf.src: "192.168.31.1"'}, {'query': ['message:a']},
                         {'start': '2026-12-12', 'end': '2026-12-13', 'advanced': {'timestamp': 'message'}}):
