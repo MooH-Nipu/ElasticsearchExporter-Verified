@@ -324,7 +324,9 @@ def SearchGroup(es, index_name, settings, field_filter, TotalExported = 0, Exclu
       #break if got all results
       if CurrentExported >= expected:
         break
-      if settings['page_delay']:
+      if settings.get('check_pause') and msg_WriteResults.get('ts'):
+        settings['check_pause'](settings['page_delay'])
+      elif settings['page_delay']:
         sleep(settings['page_delay'])
 
     if CurrentExported != expected:

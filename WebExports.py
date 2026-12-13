@@ -33,6 +33,10 @@ from WebFiles import (
 from WebQuery import apply_advanced, apply_exclusive_end, apply_expression
 
 
+class PauseExport(Exception):
+    pass
+
+
 class Jobs:
     def __init__(self, settings):
         self.settings = settings
@@ -41,6 +45,7 @@ class Jobs:
         self.active = threading.Lock()
         self.previews = {}
         self.jobs = {}
+        self.pending = {}
         self.files = {}
         # Credentials live in this process only: never written to disk, dropped on disconnect/restart.
         self.session = None
@@ -127,14 +132,7 @@ class Jobs:
         if bool(username) != bool(password):
             raise InputError("Fill both username and password, or leave both empty.")
         with self.lock:
-            if (
-                self.active.locked()
-                or self.session is not None
-                and any(j["state"] == "running" for j in self.jobs.values())
-            ):
-                raise InputError(
-                    "An export is running. Wait for it to finish before switching cluster."
-                )
+            self._guard_session()
             client = None
             try:
                 client = config.make_client(url, username, password)
@@ -174,8 +172,13 @@ class Jobs:
             )
             return self.session_state()
 
+    def _guard_session(self):
+        if self.active.locked() or self.pending:
+            raise InputError("Finish running or paused jobs before changing cluster.")
+
     def disconnect(self):
         with self.lock:
+            self._guard_session()
             if self.session is not None and self.session["source"] == "form":
                 closer = getattr(self.session["client"], "close", None)
                 if callable(closer):
@@ -279,7 +282,7 @@ class Jobs:
     def _job(self, label):
         ident = secrets.token_urlsafe(12)
         if len(self.jobs) >= 40:
-            old = self.jobs.pop(next(iter(self.jobs)))
+            old = self.jobs.pop(next(k for k in self.jobs if k not in self.pending))
             for item in old["files"]:
                 self.files.pop(item["id"], None)
         self.jobs[ident] = dict(
@@ -299,27 +302,81 @@ class Jobs:
                 raise InputError(
                     "Preview expired or already used. Count matches again."
                 )
-            if not self.active.acquire(False):
-                raise InputError("Another job is running.")
-            _, s, folder, counts = self.previews.pop(token)
+            _, s, folder, counts = preview
+            if self.session is None or s["es"] is not self.session["client"]:
+                raise InputError("Cluster changed. Count matches again.")
+            if any(ctx[1] == folder and ctx[0]["output_name"] == s["output_name"] for ctx in self.pending.values()):
+                raise InputError("Another job owns this output. Resume it or use another name.")
+            if len(self.pending) >= 39 or not self.active.acquire(False):
+                raise InputError("Another job is running or too many jobs are paused.")
+            self.previews.pop(token)
             ident = self._job(s["output_name"])
-            threading.Thread(
-                target=self._export, args=(ident, s, folder, counts), daemon=True
-            ).start()
+            supported = bool(s["TimeSeries"] and s.get("resume", True))
+            self.jobs[ident].update(pause_supported=supported, pause_reason="" if supported else "Pause requires TimeSeries and resume checkpoints.")
+            self.pending[ident] = (s, folder, counts, threading.Event(), self.session)
+            self._launch(ident)
             return ident
 
-    def _export(self, ident, base, folder, counts):
+    def _launch(self, ident):
+        try:
+            threading.Thread(target=self._export, args=(ident,), daemon=True).start()
+        except RuntimeError:
+            self.pending.pop(ident)
+            self.jobs[ident]["state"] = "failed"
+            self.active.release()
+            raise
+
+    def control(self, ident, action):
+        with self.lock:
+            if not isinstance(ident, str) or ident not in self.jobs or action not in ("pause", "resume"):
+                raise InputError("Unknown job or action.")
+            job = self.jobs[ident]
+            if ident not in self.pending or job["state"] not in ("running", "pausing", "paused"):
+                raise InputError("This job has finished.")
+            if not job["pause_supported"]:
+                raise InputError(job["pause_reason"])
+            base, _, counts, event, session = self.pending[ident]
+            if action == "pause" and job["state"] == "running":
+                event.set()
+                job["state"] = "pausing"
+            elif action == "resume" and job["state"] == "pausing":
+                raise InputError("Wait for the current page to finish.")
+            elif action == "resume" and job["state"] == "paused":
+                if not self.active.acquire(False):
+                    raise InputError("Another job is running.")
+                try:
+                    if self.session is not session or any(number_of(base["es"], n, base["query_filter"]) != c for n, c in counts.items()):
+                        raise InputError("Cluster or match count changed. Cannot resume.")
+                except BaseException:
+                    self.active.release()
+                    raise
+                event.clear()
+                job["state"] = "running"
+                self._launch(ident)
+            return deepcopy(job)
+
+    def _export(self, ident):
+        base, folder, counts, event, active = self.pending[ident]
+
+        def check_pause(delay=0):
+            if event.wait(delay):
+                raise PauseExport
+
         job = self.jobs[ident]
         try:
-            for index, matched in counts.items():
-                row = dict(index=index, matched=matched, exported=0, state="running")
+            for position, (index, matched) in enumerate(counts.items()):
                 with self.lock:
-                    job["rows"].append(row)
+                    rows = job["rows"]
+                    if len(rows) <= position:
+                        rows.append(dict(index=index, matched=matched, exported=0, state="pending"))
+                    row = rows[position]
+                    if row["state"] not in ("paused", "pending"):
+                        continue
+                    row["state"] = "running"
+                    check_pause()
                     job["progress"] = "Checking " + index
 
                 # Bind disk checkpoints to the exact query, cluster, projection and output semantics.
-                with self.lock:
-                    active = self.session or {}
                 signature = [
                     active.get("url", ""),
                     active.get("username", ""),
@@ -350,6 +407,7 @@ class Jobs:
                     index_name=index,
                     fullpath=str(directory),
                     on_progress=progress,
+                    check_pause=check_pause if job["pause_supported"] else None,
                 )
                 with output_lock(directory):
                     exported, state, artifacts = finish_export(s, directory, matched)
@@ -363,6 +421,12 @@ class Jobs:
                     if any(r["state"] == "mismatch" for r in job["rows"])
                     else "complete"
                 )
+        except PauseExport:
+            with self.lock:
+                job["rows"][-1]["state"] = "paused"
+                job.update(state="paused", progress="Paused at a safe page boundary.")
+                self.active.release()
+            return
         except (Exception, SystemExit) as exc:
             with self.lock:
                 job["state"] = "failed"
@@ -373,7 +437,8 @@ class Jobs:
                     if isinstance(exc, InputError)
                     else "Export failed. Check cluster access and disk space; preview the same job to retry."
                 )
-        finally:
+        with self.lock:
+            self.pending.pop(ident)
             self.active.release()
 
     def history(self):

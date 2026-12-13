@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -155,6 +156,79 @@ class WebTests(unittest.TestCase):
         data.write_bytes(b'tampered')  # disposable test output
         failed = self.run_job(**opts)
         self.assertEqual((failed['state'], failed['files']), ('failed', []))
+
+    def test_pause_then_resume_split_with_fresh_pit(self):
+        self.es.indices.get.return_value = {'logs-1': {}, 'logs-2': {}}
+        self.es.count.side_effect = lambda index, **kw: {'count': 1 if index == 'logs-1' else 2}
+        self.es.open_point_in_time.side_effect = [{'id': n} for n in ('first', 'partial', 'fresh')]
+        entered, release = threading.Event(), threading.Event()
+
+        def page(pit, query, **kw):
+            pid = pit['id']
+            if pid == 'partial':
+                entered.set()
+                self.assertTrue(release.wait(5))
+            if pid == 'fresh':
+                self.assertIn({'ids': {'values': ['partial']}}, query['bool']['filter'][-1]['bool']['must_not'])
+            hit = dict(self.es.search.return_value['hits']['hits'][0], _id=pid, _source={'message': pid})
+            return {'timed_out': False, '_shards': {'failed': 0}, 'hits': {'total': 2 if pid == 'partial' else 1, 'hits': [hit]}}
+
+        self.es.search.side_effect = page
+        self.jobs.settings.update(TimeSeries=True, resume=True)
+        preview = self.jobs.preview(dict(index='logs-*', split=True, format='csv', name='sample', fields='message'))
+        ident = self.jobs.start(preview['token'])
+        def settled():
+            self.assertTrue(self.jobs.active.acquire(timeout=5))
+            self.jobs.active.release()
+            return self.jobs.history()[0]
+        try:
+            self.assertTrue(entered.wait(5))
+            for _ in range(2):
+                self.assertEqual(self.jobs.control(ident, 'pause')['state'], 'pausing')
+            with self.assertRaises(InputError):
+                self.jobs.disconnect()
+        finally:
+            release.set()
+        paused = settled()
+        self.assertEqual(paused['state'], 'paused', paused)
+        self.assertEqual([r['exported'] for r in paused['rows']], [1, 1])
+        raw, = self.root.rglob('*.ndjson')
+        self.assertEqual(json.loads(raw.read_text()), {'message': 'partial'})
+        self.assertEqual(json.loads(raw.with_suffix('.ndjson.checkpoint').read_text())['lines'], 1)
+        self.assertFalse(list(raw.parent.glob('*.checksums')) + list(raw.parent.glob('*.csv')))
+        self.assertEqual(self.es.close_point_in_time.call_args.kwargs['body'], {'id': 'partial'})
+        for fn in (lambda: self.jobs.start(preview['token']), self.jobs.disconnect,
+                   lambda: self.jobs.connect({'url': 'http://localhost:9200'})):
+            with self.assertRaises(InputError):
+                fn()
+        with self.jobs.active, self.assertRaisesRegex(InputError, 'running'):
+            self.jobs.control(ident, 'resume')
+        with patch.object(self.es, 'count', return_value={'count': 9}), self.assertRaisesRegex(InputError, 'count changed'):
+            self.jobs.control(ident, 'resume')
+        self.assertEqual(self.jobs.control(ident, 'resume')['state'], 'running')
+        done = settled()
+        self.assertEqual(done['state'], 'complete', done)
+        self.assertEqual(len(done['rows']), 2)
+        self.assertEqual(done['files'][:3], paused['files'])
+        self.assertEqual(len(done['files']), 6)
+        csv, _, manifest = [self.jobs.artifact(f['id']) for f in done['files'][3:]]
+        self.assertEqual(csv.read_text().splitlines(), ['message', 'partial', 'fresh'])
+        self.assertEqual(json.loads(manifest.read_text())[csv.name]['sha1'], hashlib.sha1(csv.read_bytes()).hexdigest())
+        self.assertEqual(self.es.close_point_in_time.call_count, 3)
+        for job, action in ((ident, 'pause'), (ident, 'resume'), ([], 'pause'), ('unknown', 'pause'), (ident, {})):
+            with self.assertRaises(InputError):
+                self.jobs.control(job, action)
+
+    def test_unsupported_pause(self):
+        for temporal, resume in ((False, True), (True, False)):
+            self.jobs.settings.update(TimeSeries=temporal, resume=resume)
+            token = self.jobs.preview({'index': 'logs-*'})['token']
+            with patch('threading.Thread.start'):
+                ident = self.jobs.start(token)
+            self.assertFalse(self.jobs.history()[0]['pause_supported'])
+            with self.assertRaisesRegex(InputError, 'TimeSeries'):
+                self.jobs.control(ident, 'pause')
+            self.jobs._export(ident)
 
     def test_partial_search_does_not_publish_files(self):
         self.es.search.return_value['timed_out'] = True
