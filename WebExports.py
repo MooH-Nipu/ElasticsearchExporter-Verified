@@ -1,14 +1,11 @@
 """Local web jobs. Query construction, paging, conversion and file filtering use the CLI libraries."""
 
 import errno
-import json
-import shutil
 import logging
 import os
 import secrets
 import threading
 from copy import deepcopy
-from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -18,15 +15,24 @@ from WebFiles import (
     export_directory,
     filter_output,
     finish_export,
-    inside,
     number_of,
     output_lock,
     short,
 )
 from WebFiles import filename as filename
 from WebFiles import index_name as index_name
+from WebFiles import inside as inside
 from WebQuery import prepare_export
-from WebStorage import RECOVERY, check_space, persist_root, validate_root
+from WebStorage import (
+    RECOVERY,
+    check_space,
+    checked_artifact,
+    identity,
+    load_root,
+    page_monitor,
+    select_root,
+    storage_state,
+)
 
 
 class PauseExport(Exception):
@@ -36,20 +42,7 @@ class PauseExport(Exception):
 class Jobs:
     def __init__(self, settings):
         self.settings = settings
-        self.root = Path(settings["backup_folder"]).resolve()
-        self.sidecar = Path(settings.get("web_settings_path", Path(__file__).with_name("web-settings.json")))
-        self.output_warning = ""
-        try:
-            with self.sidecar.open(encoding="utf-8") as file:
-                value = json.load(file)["output_root"]
-            self.root = validate_root(value)
-            if str(self.root) != value:
-                raise InputError("Saved output folder changed.")
-        except FileNotFoundError:
-            if os.path.lexists(self.sidecar):
-                self.output_warning = "Saved output folder unavailable. Choose a writable output folder."
-        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
-            self.output_warning = "Cannot use saved output settings. Choose a writable output folder."
+        self.root, self.sidecar, self.output_warning = load_root(settings)
         self.lock = threading.RLock()
         self.active = threading.Lock()
         self.previews = {}
@@ -131,9 +124,7 @@ class Jobs:
             or parsed.path not in ("", "/")
             or "@" in parsed.netloc
         ):
-            raise InputError(
-                "Enter a bare URL like https://host:9200, without a path or trailing query."
-            )
+            raise InputError("Enter a bare URL like https://host:9200, without a path or trailing query.")
         username = short(data.get("username") or "", 200) or None
         password = data.get("password") or ""
         if not isinstance(password, str) or len(password) > 500 or "\x00" in password:
@@ -148,9 +139,7 @@ class Jobs:
                 info = client.info()
                 version = info.get("version") if hasattr(info, "get") else None
                 if not isinstance(version, dict) or not version.get("number"):
-                    raise InputError(
-                        "%s did not answer as Elasticsearch." % parsed.hostname
-                    )
+                    raise InputError("%s did not answer as Elasticsearch." % parsed.hostname)
             except Exception as exc:
                 if client is not None:
                     closer = getattr(client, "close", None)
@@ -160,17 +149,12 @@ class Jobs:
                     detail = str(exc)
                 elif isinstance(exc, OSError):
                     # The request is made by this server, not the browser: the cluster must be reachable here.
-                    detail = (
-                        "unreachable from this machine (%s) — start the exporter on a host that can reach it"
-                        % (exc.strerror or type(exc).__name__)
+                    detail = "unreachable from this machine (%s) — start the exporter on a host that can reach it" % (
+                        exc.strerror or type(exc).__name__
                     )
                 else:
-                    detail = (str(exc).splitlines() or [""])[0][:200] or type(
-                        exc
-                    ).__name__
-                raise InputError(
-                    "Cannot use %s: %s" % (parsed.hostname, detail)
-                ) from exc
+                    detail = (str(exc).splitlines() or [""])[0][:200] or type(exc).__name__
+                raise InputError("Cannot use %s: %s" % (parsed.hostname, detail)) from exc
             self.previews.clear()  # Counts belong to the previous cluster; never reuse them.
             self._remember(
                 client,
@@ -211,16 +195,7 @@ class Jobs:
 
     def output_state(self):
         with self.lock:
-            free, warning = None, self.output_warning
-            if not warning:
-                try:
-                    if validate_root(str(self.root)) != self.root:
-                        raise InputError("Output folder changed.")
-                    free = shutil.disk_usage(self.root).free
-                except (OSError, RuntimeError, ValueError):
-                    warning = "Output folder unavailable. Choose a writable output folder."
-            return dict(output_root=str(self.root), output_free_bytes=free,
-                        output_warning=warning, output_ready=not warning)
+            return storage_state(self.root, self.output_warning)
 
     def require_output(self):
         state = self.output_state()
@@ -232,13 +207,7 @@ class Jobs:
         with self.lock:
             if self.active.locked() or self.pending:
                 raise InputError("Finish running or paused jobs before changing output folder.")
-            try:
-                root = validate_root(value)
-                shutil.disk_usage(root)
-                persist_root(self.sidecar, root)
-            except (OSError, RuntimeError) as exc:
-                raise InputError("Cannot access output folder or save output settings.") from exc
-            self.root, self.output_warning = root, ""
+            self.root, self.output_warning = select_root(value, self.sidecar), ""
             self.previews.clear()
             return self.output_state()
 
@@ -260,7 +229,9 @@ class Jobs:
             total=sum(counts.values()),
             query=s["query_filter"],
             warning=s.get("field_warning"),
-            name=s["output_name"], output_paths=list(paths), output_root=state["output_root"],
+            name=s["output_name"],
+            output_paths=list(paths),
+            output_root=state["output_root"],
             output_free_bytes=state["output_free_bytes"],
         )
 
@@ -270,40 +241,33 @@ class Jobs:
             old = self.jobs.pop(next(k for k in self.jobs if k not in self.pending))
             for item in old["files"]:
                 self.files.pop(item["id"], None)
-        self.jobs[ident] = dict(
-            id=ident, label=label, state="running", progress="", rows=[], files=[], paths=[]
-        )
+        self.jobs[ident] = dict(id=ident, label=label, state="running", progress="", rows=[], files=[], paths=[])
         return ident
 
     def remember(self, ident, path, label):
         fid = secrets.token_urlsafe(15)
-        self.files[fid] = (self.root, path)
-        self.jobs[ident]["files"].append(dict(id=fid, name=path.name, label=label,
-                                              size=path.stat().st_size, path=str(path)))
+        info = path.stat()
+        self.files[fid] = (self.root, path, identity(info))
+        self.jobs[ident]["files"].append(dict(id=fid, name=path.name, label=label, size=info.st_size, path=str(path)))
 
     def start(self, token):
         with self.lock:
             preview = self.previews.get(short(token, 80))
             if not preview or preview[0] < monotonic():
-                raise InputError(
-                    "Preview expired or already used. Count matches again."
-                )
+                raise InputError("Preview expired or already used. Count matches again.")
             self.require_output()
             _, s, folder, counts, paths = preview
             if self.session is None or s["es"] is not self.session["client"]:
                 raise InputError("Cluster changed. Count matches again.")
             if self.pending or not self.active.acquire(False):
-                raise InputError(
-                    "Another export is running or paused. Resume it first."
-                )
+                raise InputError("Another export is running or paused. Resume it first.")
             self.previews.pop(token)
             ident = self._job(s["output_name"])
             supported = bool(s["TimeSeries"] and s.get("resume", True))
             self.jobs[ident].update(
-                paths=list(paths), pause_supported=supported,
-                pause_reason=""
-                if supported
-                else "Pause requires TimeSeries and resume checkpoints.",
+                paths=list(paths),
+                pause_supported=supported,
+                pause_reason="" if supported else "Pause requires TimeSeries and resume checkpoints.",
             )
             self.pending[ident] = (s, folder, counts, threading.Event(), self.session)
             self._launch(ident)
@@ -320,11 +284,7 @@ class Jobs:
 
     def control(self, ident, action):
         with self.lock:
-            if (
-                not isinstance(ident, str)
-                or ident not in self.jobs
-                or action not in ("pause", "resume")
-            ):
+            if not isinstance(ident, str) or ident not in self.jobs or action not in ("pause", "resume"):
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
             if ident not in self.pending or job["state"] not in (
@@ -346,8 +306,7 @@ class Jobs:
                     raise InputError("Another job is running.")
                 try:
                     if self.session is not session or any(
-                        number_of(base["es"], n, base["query_filter"]) != c
-                        for n, c in counts.items()
+                        number_of(base["es"], n, base["query_filter"]) != c for n, c in counts.items()
                     ):
                         raise InputError("Cluster or match count changed.")
                 except BaseException as exc:
@@ -395,33 +354,13 @@ class Jobs:
                     job["progress"] = "Checking " + index
 
                 directory = export_directory(base["web_root"], folder, active, index, base)
-                raw = directory / (base["FileNameOther"] + ".ndjson")
-                estimate = None
-
-                def progress(done, total, line):
-                    nonlocal estimate
-                    written = raw.stat().st_size if raw.exists() else 0
-                    if estimate is None and done:
-                        estimate = (written * matched + done - 1) // done
-                    projected = max(estimate or 0, written)
-                    check_space(directory, projected - written + (2 * projected if base["export-csv"] else 0))
-                    if estimate is not None:
-                        line += f" · NDJSON estimate: {estimate:,} bytes (not guaranteed)"
-                    with self.lock:
-                        row["exported"] = done
-                        job["progress"] = line
-                    # The existing engine calls progress only after writing its page/checkpoint.
-                    checkpoint = directory / (
-                        base["FileNameOther"] + ".ndjson.checkpoint"
-                    )
-                    if job["pause_supported"] and checkpoint.is_file():
-                        check_pause(base["page_delay"] if done < total else 0)
-
+                progress = page_monitor(directory, base, matched, job, row, self.lock, check_pause, check_space)
                 s = dict(
                     base,
                     index_name=index,
                     fullpath=str(directory),
-                    on_progress=progress, before_conversion=check_space,
+                    on_progress=progress,
+                    before_conversion=check_space,
                     page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
                 with output_lock(directory):
@@ -431,11 +370,7 @@ class Jobs:
                     for artifact in artifacts:
                         self.remember(ident, artifact, index)
             with self.lock:
-                job["state"] = (
-                    "mismatch"
-                    if any(r["state"] == "mismatch" for r in job["rows"])
-                    else "complete"
-                )
+                job["state"] = "mismatch" if any(r["state"] == "mismatch" for r in job["rows"]) else "complete"
         except PauseExport:
             with self.lock:
                 job["rows"][-1]["state"] = "paused"
@@ -462,17 +397,9 @@ class Jobs:
         with self.lock:
             return deepcopy(list(reversed(self.jobs.values())))
 
-    def artifact(self, ident):
+    def artifact(self, ident, opened=None):
         with self.lock:
-            root, path = self.files.get(ident, (None, None))
-        if (
-            not path
-            or inside(root, *path.relative_to(root).parts) != path
-            or not path.is_file()
-            or path.stat().st_nlink != 1
-        ):
-            raise InputError("File not available.")
-        return path
+            return checked_artifact(self.files.get(ident), opened)
 
     def filter(self, stream, length, data, existing=None):
         with self.lock:
@@ -481,9 +408,7 @@ class Jobs:
             if not self.active.acquire(False):
                 raise InputError("Another job is running.")
         try:
-            output, scanned, kept = filter_output(
-                self.root, source, stream, length, data
-            )
+            output, scanned, kept = filter_output(self.root, source, stream, length, data)
             with self.lock:
                 ident = self._job(output.stem)
                 self.jobs[ident].update(
