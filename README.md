@@ -240,7 +240,7 @@ python .\ElasticExporterCLI.py `
   --export-csv
 ```
 
-`--start` and `--end` use the configured local UTC offset. If neither is supplied, the existing date prompt is controlled by `PROMPT_TIME_RANGE`. `--output-name` takes precedence over `OUTPUT_NAME`; if both are empty, the existing output-name prompt is used.
+Dates without an offset use `LOCAL_UTC_OFFSET` (WIB by default); explicit offsets stay explicit. Omit both date flags to use the `PROMPT_TIME_RANGE` setting. For the filename, `--output-name` wins over `OUTPUT_NAME`. With neither set, the CLI asks for a name.
 
 `--filter` selects documents. Repeat it for multiple field/value pairs and use `--filter-logic=or` when any pair may match. `--exclude-filter` removes documents matching any supplied exclusion clause. Values containing `*` or `?` use an Elasticsearch wildcard query; other values use an exact keyword term when available and otherwise `match_phrase`. When command filters are supplied, the interactive `PROMPT_FIELD_FILTER` prompt is skipped.
 
@@ -297,7 +297,7 @@ exported/
         └── waf-sultra-policy.ndjson.checkpoint   # resume anchor
 ```
 
-`OUTPUT_FORMAT=csv` creates `incident-july.csv` and removes the temporary NDJSON after successful conversion. Nested objects become dotted CSV columns. Lists are stored as JSON text. Current checksum metadata describes the temporary NDJSON, not the resulting CSV.
+`OUTPUT_FORMAT=csv` creates `incident-july.csv` and removes the temporary NDJSON after successful conversion. Nested objects become dotted CSV columns. Lists are stored as JSON text. CLI checksum metadata describes the temporary NDJSON, not the resulting CSV; the web app instead checksums the final downloadable file.
 
 Existing `all.checksums` marks a completed run and causes that output directory to be skipped. Use a different `OUTPUT_NAME` for a distinct query or remove the old output directory deliberately before rerunning it.
 
@@ -305,9 +305,9 @@ Existing `all.checksums` marks a completed run and causes that output directory 
 
 ## Resume a failed export
 
-An interrupted export keeps what it already wrote, so you never restart from zero.
+Timestamp-based exports can resume from a saved checkpoint. This requires `RESUME=true` and `TIME_SERIES=true`; without a usable checkpoint, that group must restart.
 
-While a group is exporting, a `<group>.ndjson.checkpoint` file is written after every page. If the run dies, the file and the checkpoint stay on disk. Run the **same command** again and it continues:
+Each completed page updates `<group>.ndjson.checkpoint`. After an interruption, leave the partial NDJSON and checkpoint together, then rerun the same command:
 
 ```text
 Exporting : waf-sultra-policy for index aria-waf-*
@@ -349,7 +349,7 @@ When no command-line `--filter` is supplied, the CLI can discover searchable fie
 - `term` for a `.keyword` field
 - `match_phrase` when no keyword field exists
 
-It also checks each returned `_source` against the selected exact value before writing. Field prompting stays disabled by default because `_field_caps` behavior varies across Elasticsearch client/server versions.
+The selected value is checked against each returned `_source` before writing, too. Field prompting is off by default: some client/server combinations reject `_field_caps`, so enable it only after checking discovery against your cluster.
 
 For the more compatible option, export first and use `FilterExport.py`.
 
