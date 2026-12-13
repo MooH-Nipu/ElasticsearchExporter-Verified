@@ -355,7 +355,7 @@ def _ExportAndVerify(es, settings, AllItems):
         # writes 'all.checksums' so a rerun does not export the same folder twice
         FinishFolder(settings, matched)
         _VerifyExport(settings, matched)
-    except Exception as error:  # noqa: BLE001 - one bad index must not abort the batch
+    except Exception as error:  # One failed index must not abort the batch.
         print(f"Export failed in ProcessIndex: {error}")
         traceback.print_exc()
 
