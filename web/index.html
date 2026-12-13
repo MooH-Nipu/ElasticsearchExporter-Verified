@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ElasticExporter · Export workspace</title><link rel="stylesheet" href="/app.css">
-<script defer src="/app.js"></script></head>
+<script defer src="/transfer.js"></script><script defer src="/app.js"></script></head>
 <body>
 <header class="topbar">
   <div class="brand"><div class="mark" aria-hidden="true">EX</div><div><b>ElasticExporter</b><span>verified export workspace</span></div></div>
@@ -69,6 +69,7 @@
         </details>
       </fieldset>
       <fieldset><legend>3 · Output</legend>
+        <label for="outputRoot">Destination folder on exporter machine</label><input id="outputRoot" aria-describedby="rootStatus"><button type="button" id="saveRoot" disabled>Save folder</button><p id="rootStatus" role="status"></p>
         <div class="grid"><label>Format<select id="format"><option value="json">NDJSON</option><option value="csv">CSV (flattened)</option></select></label>
           <label>Fields to export<select id="shape"><option value="hit">Full hit with metadata</option><option value="all">All source fields</option><option value="selected">Selected source fields</option></select></label></div>
         <label id="pathsLabel" hidden>Source paths, comma-separated<input id="paths" placeholder="@timestamp,agent.name,status"></label>
@@ -93,14 +94,14 @@
     </form>
     <p class="statusline" id="queryStatus" role="status"></p>
     <section id="review" hidden aria-live="polite">
-      <h3>Review before export</h3><strong id="count"></strong><p class="written">Nothing has been written yet.</p><ul id="breakdown"></ul>
+      <h3>Review before export</h3><strong id="count"></strong><p class="written">Nothing has been written yet.</p><p id="plannedRoot"></p><div id="plannedPaths"></div><ul id="breakdown"></ul>
       <details><summary>Elasticsearch query</summary><pre id="dsl"></pre></details>
     </section>
   </section>
 
   <section class="panel" id="jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
     <div class="head"><div><p class="eyebrow">This session</p><h2>Results</h2></div><p>Exports and filtered files, ready to download.</p></div>
-    <p class="statusline" id="jobStatus" role="status"></p><div id="jobList"></div>
+    <p id="deviceHelp">Save to this device copies one file to a browser-selected folder. Keep this tab open; after reload, start a new copy. Your exporter retains its files.</p><p class="statusline" id="jobStatus" role="status"></p><div id="jobList"></div>
   </section>
 
   <section class="panel" id="files" role="tabpanel" aria-labelledby="tab-files" hidden>
