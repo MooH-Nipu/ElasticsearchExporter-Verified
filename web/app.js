@@ -81,10 +81,10 @@ function showFields() {
   $('dictionaryList').replaceChildren(...rows);
   text('fieldStatus', `${number(matches.length)} matching field${matches.length === 1 ? '' : 's'}${matches.length > rows.length ? '; showing the first 100. Type to narrow the list.' : '.'}`);
 }
-async function loadFields() {
+async function loadFields(preserve = true) {
   const index = selectedIndex();
   if (!index) return;
-  const previous = $('timestamp').value || defaultTimestamp;
+  const previous = preserve ? $('timestamp').value || defaultTimestamp : defaultTimestamp;
   resetFields(); const seq = fieldRequest;
   $('dictionary').open = true; text('fieldStatus', 'Loading searchable fields…');
   try {
@@ -95,7 +95,8 @@ async function loadFields() {
     $('timestamp').replaceChildren(...(dates.length ? dates.map(n => new Option(n, n)) : [new Option('No mapped date fields', '')]));
     if (dates.includes(previous)) $('timestamp').value = previous;
     $('timestamp').disabled = !dates.length;
-    $('TimeSeries').checked = dates.length > 0 && defaultTimeSeries; $('resume').disabled = !$('TimeSeries').checked;
+    if (!dates.length || !preserve) $('TimeSeries').checked = dates.length > 0 && defaultTimeSeries;
+    $('resume').disabled = !$('TimeSeries').checked;
     syncTime(); showFields(); invalidate();
   } catch (e) { if (seq === fieldRequest) { text('fieldStatus', e.message); syncTime(); } }
 }
@@ -104,11 +105,11 @@ function resetFields() {
   $('timestamp').replaceChildren(new Option('Choose an index to load date fields', '')); $('timestamp').disabled = true;
   text('fieldStatus', 'Choose an index to load its fields automatically.');
 }
-function indexChanged() {
-  clearTimeout(fieldTimer); resetFields(); invalidate();
+function indexChanged(preserve = false) {
+  clearTimeout(fieldTimer); invalidate();
   const custom = $('index').value === ':custom';
   $('customIndexLabel').hidden = !custom; $('customIndex').required = custom;
-  if (selectedIndex()) loadFields();
+  if (selectedIndex()) loadFields(preserve); else resetFields();
 }
 async function loadIndices(preferred = selectedIndex()) {
   const seq = ++indexRequest; $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = true; text('discovery', 'Looking up indices…');
@@ -120,12 +121,12 @@ async function loadIndices(preferred = selectedIndex()) {
       if (!names.includes(preferred)) $('customIndex').value = preferred;
     }
     text('discovery', names.length ? `${number(names.length)} indices / patterns available. Fields load when you choose one.` : 'No indices listed. Try a custom index if your account has read access.');
-    indexChanged();
+    indexChanged(true);
   } catch (err) {
     if (seq !== indexRequest) return;
     $('index').replaceChildren(new Option('Choose an index…', ''), new Option('Custom index or wildcard…', ':custom'));
     if (preferred) { $('index').value = ':custom'; $('customIndex').value = preferred; }
-    indexChanged(); text('discovery', `${err.message} You can still enter a custom index or retry discovery.`);
+    indexChanged(true); text('discovery', `${err.message} You can still enter a custom index or retry discovery.`);
   } finally { if (seq === indexRequest) $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = false; }
 }
 function syncTime() {
@@ -230,11 +231,11 @@ $('disconnect').onclick = async () => {
   finally { $('disconnect').disabled = false; }
 };
 for (const name of ['query', 'jobs', 'files']) $('tab-' + name).onclick = () => selectTab(name);
-$('browse').onclick = loadFields;
-$('index').onchange = indexChanged;
+$('browse').onclick = () => loadFields();
+$('index').onchange = () => indexChanged();
 $('refreshIndices').onclick = () => loadIndices(selectedIndex());
 $('customIndex').oninput = () => {
-  resetFields(); clearTimeout(fieldTimer); fieldTimer = setTimeout(loadFields, 400);
+  resetFields(); clearTimeout(fieldTimer); fieldTimer = setTimeout(() => loadFields(false), 400);
 };
 $('timePreset').onchange = syncTime;
 for (const id of ['start', 'end']) $(id).oninput = () => { $('end').setCustomValidity(''); };

@@ -416,7 +416,7 @@ Supported input extensions: `.csv`, `.ndjson`, `.jsonl`, and newline-delimited `
 python -m unittest -v
 ```
 
-Tests use mocks and temporary files. They do not require a live Elasticsearch cluster, network access, or a `.env`.
+Tests use mocks and temporary files. They do not require a live Elasticsearch cluster, network access, or a `.env`. Optional UI regression check: `node test_web_ui.js` (Node is for this check only; running the web UI still needs no Node/build step).
 
 | File | Covers |
 | --- | --- |
