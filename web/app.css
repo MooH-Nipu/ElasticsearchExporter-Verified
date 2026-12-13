@@ -87,7 +87,7 @@ padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--pan
 .filterRow label{margin:0}
 .filterRow button{margin:0}
 #dictionaryList{list-style:none;margin:8px 0 0;padding:0;max-height:280px;overflow:auto;display:grid;gap:4px}
-#dictionaryList li{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;background:var(--panel)}
+#dictionaryList li{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:8px;padding:6px 8px;border-radius:6px;background:var(--panel)}
 #dictionaryList li span{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:12px var(--mono)}
 #dictionaryList li button{min-height:26px;padding:2px 8px;font-size:11px}
 #jobList{display:grid;gap:10px}
@@ -114,6 +114,8 @@ font:11.5px/1.6 var(--mono);overflow:auto;max-height:320px}
 .gate-card .grid label{margin-bottom:0}
 [hidden]{display:none!important}
 @media (max-width:720px){
+#dictionaryList li{grid-template-columns:1fr 1fr}
+#dictionaryList li span{grid-column:1/-1}
 .grid,.grid3{grid-template-columns:1fr}
 .filterRow{grid-template-columns:1fr 1fr;gap:8px}
 .filterRow button{grid-column:1/-1}

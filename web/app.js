@@ -64,7 +64,7 @@ function showFields() {
   const rows = [];
   for (const {name, type} of matches.slice(0, 100)) {
     const li = el('li', '');
-    li.append(el('span', `${name} · ${type}`));
+    const caption = el('span', `${name} · ${type}`); caption.title = `${name} · ${type}`; li.append(caption);
     const use = el('button', 'Query'); use.type = 'button'; use.setAttribute('aria-label', `Query on ${name}`);
     use.onclick = () => {
       const input = $('expression'); input.value += `${input.value.trim() ? ' AND ' : ''}${name}: ""`;
@@ -111,7 +111,7 @@ function indexChanged() {
   if (selectedIndex()) loadFields();
 }
 async function loadIndices(preferred = selectedIndex()) {
-  const seq = ++indexRequest; $('refreshIndices').disabled = true; text('discovery', 'Looking up indices…');
+  const seq = ++indexRequest; $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = true; text('discovery', 'Looking up indices…');
   try {
     const names = await api('/api/indices'); if (seq !== indexRequest) return;
     $('index').replaceChildren(new Option('Choose an index…', ''), ...names.map(n => new Option(n, n)), new Option('Custom index or wildcard…', ':custom'));
@@ -126,7 +126,7 @@ async function loadIndices(preferred = selectedIndex()) {
     $('index').replaceChildren(new Option('Choose an index…', ''), new Option('Custom index or wildcard…', ':custom'));
     if (preferred) { $('index').value = ':custom'; $('customIndex').value = preferred; }
     indexChanged(); text('discovery', `${err.message} You can still enter a custom index or retry discovery.`);
-  } finally { if (seq === indexRequest) $('refreshIndices').disabled = false; }
+  } finally { if (seq === indexRequest) $('refreshIndices').disabled = $('index').disabled = $('customIndex').disabled = false; }
 }
 function syncTime() {
   const custom = $('timePreset').value === 'custom';
@@ -147,7 +147,7 @@ function timeRange() {
   let end = Date.now() + Number($('local_utc_offset').value) * 3600000, start;
   const midnight = Date.parse(new Date(end).toISOString().slice(0, 10) + 'T00:00:00.000Z');
   if (preset === 'today') start = midnight;
-  else if (preset === 'yesterday') { start = midnight - 86400000; end = midnight - 1; }
+  else if (preset === 'yesterday') { start = midnight - 86400000; end = midnight; }
   else start = end - {'15m': 900000, '1h': 3600000, '24h': 86400000, '7d': 604800000}[preset];
   return [start, end].map(t => new Date(t).toISOString().slice(0, -1));
 }
@@ -169,7 +169,7 @@ function query() {
   }
   const [start, end] = timeRange();
   if (start && !$('timestamp').value) throw Error('Choose an index with a mapped date field, or select All dates.');
-  return {index: selectedIndex(), query: $('expression').value.trim(), include, exclude, logic: $('logic').value, start, end,
+  return {index: selectedIndex(), query: $('expression').value.trim(), include, exclude, logic: $('logic').value, start, end, end_exclusive: $('timePreset').value === 'yesterday',
     fields: {all: 'all', selected: $('paths').value, hit: null}[$('shape').value], format: $('format').value,
     name: $('name').value.trim(), folder: $('folder').value.trim(), split: $('split').checked,
     exact_source: $('exactSource').checked, advanced};
