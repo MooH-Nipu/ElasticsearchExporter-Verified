@@ -4,7 +4,9 @@ import argparse
 import ipaddress
 import json
 import secrets
-import shutil
+import os
+import re
+import stat
 import socket
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
         pass  # Paths and query strings can contain investigation details.
 
     def headers_for(
-        self, status, length, mime, attachment=None, cookie=None, location=None
+        self, status, length, mime, attachment=None, cookie=None, location=None, extra=None
     ):
         self.send_response(status)
         for k, v in {
@@ -70,6 +72,8 @@ class Handler(BaseHTTPRequestHandler):
             "X-Frame-Options": "DENY",
             "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
         }.items():
+            self.send_header(k, v)
+        for k, v in (extra or {}).items():
             self.send_header(k, v)
         if cookie:
             self.send_header("Set-Cookie", cookie)
@@ -89,7 +93,8 @@ class Handler(BaseHTTPRequestHandler):
             else json.dumps(data, ensure_ascii=True).encode()
         )
         self.headers_for(status, len(body), mime)
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def host_ok(self, value, port):
         """Host header must name this machine by loopback, or by any private IP once LAN mode is on.
@@ -135,6 +140,51 @@ class Handler(BaseHTTPRequestHandler):
             self.origin
         ] and self.headers.get_all("X-Export-Token", []) == [self.server.nonce]
 
+    def send_artifact(self, ident):
+        jobs = self.server.jobs
+        path = jobs.artifact(ident)
+        with path.open("rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, jobs.artifact(ident).stat()):
+                raise InputError("File not available.")
+            size = info.st_size
+            tag = f'"{info.st_dev:x}-{info.st_ino:x}-{size:x}-{info.st_mtime_ns:x}-{info.st_ctime_ns:x}"'
+            extra = {"Accept-Ranges": "bytes", "ETag": tag}
+            start, end, status = 0, size - 1, 200
+            ranges = self.headers.get_all("Range", [])
+            if ranges and self.headers.get_all("If-Range", [tag]) == [tag]:
+                match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", ranges[0], re.I) if len(ranges) == 1 else None
+                if match and any(match.groups()):
+                    first, last = match.groups()
+                    start = int(first) if first else max(0, size - int(last))
+                    if first and last:
+                        end = min(end, int(last))
+                else:
+                    start = size
+                if start > end:
+                    extra["Content-Range"] = f"bytes */{size}"
+                    return self.headers_for(416, 0, "application/octet-stream", extra=extra)
+                extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+                status = 206
+            remaining = end - start + 1
+            self.headers_for(status, remaining, "application/octet-stream", path.name, extra=extra)
+            if self.command == "HEAD":
+                return
+            file.seek(start)
+            while remaining:
+                block = file.read(min(65536, remaining))
+                if not block:
+                    break
+                self.wfile.write(block)
+                remaining -= len(block)
+
+    def do_HEAD(self):
+        if not self.allowed():
+            return self.reply(403, {"error": "Local requests only."})
+        if not self.path.startswith("/files/"):
+            return self.reply(404, {"error": "Not found."})
+        return self.do_GET()
+
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path == "/" and not self.keyed():
@@ -161,6 +211,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, (ASSETS / name).read_bytes(), mime)
             if self.path == "/api/config":
                 result = {
+                    **jobs.output_state(),
                     "defaults": jobs.defaults(),
                     "token": self.server.nonce,
                     "session": jobs.session_state(),
@@ -188,13 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/jobs":
                 result = jobs.history()
             elif url.path.startswith("/files/") and not url.query:
-                path = jobs.artifact(url.path[7:])
-                with path.open("rb") as f:
-                    self.headers_for(
-                        200, path.stat().st_size, "application/octet-stream", path.name
-                    )
-                    shutil.copyfileobj(f, self.wfile, 65536)
-                return
+                return self.send_artifact(url.path[7:])
             else:
                 return self.reply(404, {"error": "Not found."})
             self.reply(200, result)
@@ -225,6 +270,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url = urlsplit(self.path)
             paths = (
+                "/api/output-root",
                 "/api/connect",
                 "/api/disconnect",
                 "/api/preview",
@@ -274,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise InputError("Invalid JSON form.") from exc
                 if not isinstance(data, dict):
                     raise InputError("Expected a form object.")
-                forms = {"/api/connect": jobs.connect, "/api/preview": jobs.preview}
+                forms = {"/api/output-root": lambda d: jobs.set_root(d.get("root")), "/api/connect": jobs.connect, "/api/preview": jobs.preview}
                 if url.path in forms:
                     result = forms[url.path](data)
                 elif url.path == "/api/disconnect":
