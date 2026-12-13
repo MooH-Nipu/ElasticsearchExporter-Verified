@@ -13,19 +13,19 @@ from WebFiles import (
     InputError,
     export_directory,
     filter_output,
-    finish_export,
     number_of,
-    output_lock,
     short,
 )
 from WebFiles import filename as filename
 from WebFiles import index_name as index_name
 from WebFiles import inside as inside
+from WebFiles import output_lock as output_lock
 from WebQuery import prepare_export
 from WebStorage import (
     RECOVERY,
     check_space,
     checked_artifact,
+    export_row,
     identity,
     load_root,
     page_monitor,
@@ -47,6 +47,7 @@ class Jobs:
         self.previews = {}
         self.jobs = {}
         self.pending = {}
+        self.resumable = {}  # interrupted jobs, kept after their slot is released
         self.files = {}
         # Credentials live in this process only: never written to disk, dropped on disconnect/restart.
         self.session = None
@@ -59,6 +60,7 @@ class Jobs:
             )
 
     def _remember(self, client, url, username, source, info=None):
+        self._forget_recovery()
         cluster = (info or {}).get("cluster_name", "")
         version = ((info or {}).get("version") or {}).get("number", "")
         self.session = dict(
@@ -146,12 +148,21 @@ class Jobs:
         if self.active.locked() or self.pending:
             raise InputError("Finish running or paused jobs before changing cluster.")
 
+    def _forget_recovery(self):
+        for ident in self.resumable:
+            self.jobs[ident].update(
+                can_resume=False,
+                progress="Connection or output folder changed. Partial files kept; count the original query again to recover.",
+            )
+        self.resumable.clear()
+
     def disconnect(self):
         with self.lock:
             self._guard_session()
             if self.session is not None and self.session["source"] == "form":
                 config.close_client(self.session["client"])
             self.session = None
+            self._forget_recovery()
             self.previews.clear()
             return {"connected": False}
 
@@ -178,7 +189,10 @@ class Jobs:
                 raise InputError(
                     "Finish running or paused jobs before changing output folder."
                 )
-            self.root, self.output_warning = select_root(value, self.sidecar), ""
+            root = select_root(value, self.sidecar)
+            if root != self.root:
+                self._forget_recovery()
+            self.root, self.output_warning = root, ""
             self.previews.clear()
             return self.output_state()
 
@@ -213,6 +227,7 @@ class Jobs:
         ident = secrets.token_urlsafe(12)
         if len(self.jobs) >= 40:
             old = self.jobs.pop(next(k for k in self.jobs if k not in self.pending))
+            self.resumable.pop(old["id"], None)
             for item in old["files"]:
                 self.files.pop(item["id"], None)
         self.jobs[ident] = dict(
@@ -223,6 +238,7 @@ class Jobs:
             rows=[],
             files=[],
             paths=[],
+            can_resume=False,
         )
         return ident
 
@@ -263,12 +279,18 @@ class Jobs:
             self._launch(ident)
             return ident
 
-    def _launch(self, ident):
+    def _launch(self, ident, checkpoint=None):
         try:
-            threading.Thread(target=self._export, args=(ident,), daemon=True).start()
+            threading.Thread(
+                target=self._export, args=(ident, checkpoint), daemon=True
+            ).start()
         except RuntimeError:
-            self.pending.pop(ident)
-            self.jobs[ident]["state"] = "failed"
+            job = self.jobs[ident]
+            context = self.pending.pop(ident)
+            job["state"] = "failed"
+            if checkpoint is not None:
+                self.resumable[ident] = (context, checkpoint)
+                job["can_resume"] = True
             self.active.release()
             raise
 
@@ -281,6 +303,9 @@ class Jobs:
             ):
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
+            if action == "resume" and (job["state"] == "paused" or job["can_resume"]):
+                self._resume(ident, job)
+                return deepcopy(job)
             pending_states = ("running", "pausing", "paused")
             if ident not in self.pending or job["state"] not in pending_states:
                 raise InputError("This job has finished.")
@@ -292,37 +317,59 @@ class Jobs:
                 job["state"] = "pausing"
             elif action == "resume" and job["state"] == "pausing":
                 raise InputError("Wait for the current page to finish.")
-            elif action == "resume" and job["state"] == "paused":
-                self._resume(ident, job)
             return deepcopy(job)
 
     def _resume(self, ident, job):
-        base, _, counts, event, session = self.pending[ident]
-        if not self.active.acquire(False):
-            raise InputError("Another job is running.")
+        interrupted = job["state"] == "failed"
+        context, checkpoint = self.resumable.get(ident) or (self.pending[ident], None)
+        base, _, counts, event, session = context
+        if (interrupted and self.pending) or not self.active.acquire(False):
+            raise InputError("Another job is running or paused.")
+        changed = False
         try:
-            if self.session is not session or any(
-                number_of(base["es"], n, base["query_filter"]) != c
-                for n, c in counts.items()
-            ):
+            changed = (
+                self.session is not session
+                or self.root != base["web_root"]
+                or any(
+                    number_of(base["es"], n, base["query_filter"]) != c
+                    for n, c in counts.items()
+                )
+            )
+            if changed:
                 raise InputError("Cluster or match count changed.")
         except BaseException as exc:
-            self.pending.pop(ident)
+            self.pending.pop(ident, None)
             for row in job["rows"]:
                 if row["state"] == "paused":
                     row["state"] = "failed"
-            message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
+            if checkpoint is not None and not changed:
+                job["can_resume"] = True
+                message = "Cannot recheck the match count. Partial files kept; restore the connection and click Resume export again."
+            else:
+                self.resumable.pop(ident, None)
+                job["can_resume"] = False
+                message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
             job.update(state="failed", progress=message)
             self.active.release()
             if isinstance(exc, Exception):
                 raise InputError(message) from exc
             raise
+        self.resumable.pop(ident, None)
         event.clear()
-        job["state"] = "running"
-        self._launch(ident)
+        for row in job["rows"]:
+            if row["state"] == "failed":
+                row["state"] = "pending"
+        job.update(state="running", can_resume=False, progress="")
+        self.pending[ident] = context
+        self._launch(ident, checkpoint)
 
-    def _export(self, ident):
+    def _export(self, ident, checkpoint=None):
         base, folder, counts, event, active = self.pending[ident]
+
+        def keep(stamp):
+            if stamp is not None:
+                with self.lock:
+                    self.resumable[ident] = (self.pending[ident], stamp)
 
         def check_pause(delay=0):
             if event.wait(delay):
@@ -337,11 +384,8 @@ class Jobs:
                     continue
 
                 directory = export_directory(folder, active, index, base)
-                if not base["web_root"].is_dir():
-                    raise InputError("Output folder unavailable.")
-                directory.mkdir(parents=True, exist_ok=True)
                 publish = self._page_updates(job, row, check_pause)
-                s = dict(
+                settings = dict(
                     base,
                     index_name=index,
                     fullpath=str(directory),
@@ -349,8 +393,10 @@ class Jobs:
                     before_conversion=check_space,
                     page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
-                with output_lock(directory):
-                    exported, state, artifacts = finish_export(s, directory, matched)
+                exported, state, artifacts = export_row(
+                    settings, matched, checkpoint, keep
+                )
+                checkpoint = None
                 with self.lock:
                     row.update(exported=exported, state=state)
                     self._remember_artifacts(ident, index, artifacts)
@@ -362,6 +408,8 @@ class Jobs:
                 )
         except PauseExport:
             with self.lock:
+                if ident not in self.resumable:
+                    keep(checkpoint)
                 job["rows"][-1]["state"] = "paused"
                 job.update(state="paused", progress="Paused at a safe page boundary.")
                 self.active.release()
@@ -378,6 +426,12 @@ class Jobs:
                     if isinstance(exc, InputError)
                     else "Export failed. Check cluster access and disk space; preview the same job to retry."
                 )
+                job["can_resume"] = ident in self.resumable
+                if job["can_resume"] and not isinstance(exc, InputError):
+                    job["progress"] = (
+                        "Export interrupted. Check the cluster connection and available disk space."
+                    )
+
         with self.lock:
             self.pending.pop(ident)
             self.active.release()

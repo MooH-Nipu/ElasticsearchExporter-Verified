@@ -3,10 +3,12 @@
 import json
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
-from WebFiles import InputError, inside
+from ExportArtifacts import LoadCheckpoint
+from WebFiles import InputError, finish_export, inside, output_lock
 
 RECOVERY = "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
 
@@ -99,6 +101,26 @@ def identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def checkpoint_stamp(directory, name):
+    """Identify the exact partial output and cursor without accepting a replacement."""
+    raw = directory / (name + ".ndjson")
+    cursor = raw.with_suffix(".ndjson.checkpoint")
+    try:
+        stats = [p.lstat() for p in (raw, cursor)]
+        if any(not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 for s in stats):
+            return None
+        state = LoadCheckpoint(cursor)
+        if (
+            state
+            and type(state["lines"]) is int
+            and 0 <= state["lines"] <= stats[0].st_size
+        ):
+            return tuple(map(identity, stats))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def checked_artifact(record, opened=None):
     if record:
         root, path, expected = record
@@ -119,6 +141,26 @@ def checked_artifact(record, opened=None):
         except OSError as exc:
             raise InputError("File not available.") from exc
     raise InputError("File not available.")
+
+
+def export_row(settings, matched, expected, on_checkpoint):
+    """Verify the saved files and resume under the same writer lock."""
+    directory = Path(settings["fullpath"])
+    if not settings["web_root"].is_dir():
+        raise InputError("Output folder unavailable.")
+    directory.mkdir(parents=True, exist_ok=True)
+    with output_lock(directory):
+        name = settings["FileNameOther"]
+        if expected is not None and checkpoint_stamp(directory, name) != expected:
+            raise InputError(
+                "Checkpoint or partial output changed. No files overwritten; inspect the saved files before starting again."
+            )
+        try:
+            return finish_export(settings, directory, matched)
+        except (Exception, SystemExit):
+            if settings["TimeSeries"] and settings.get("resume", True):
+                on_checkpoint(checkpoint_stamp(directory, name))
+            raise
 
 
 def check_space(directory, remaining):
