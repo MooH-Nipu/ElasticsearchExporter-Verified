@@ -76,7 +76,110 @@ class WebTests(unittest.TestCase):
         self.es.search.return_value = {'pit_id': 'new', 'timed_out': False, '_shards': {'failed': 0},
             'hits': {'total': 1, 'hits': [{'_id': 'r', '_index': 'logs-1', '_source': {'message': 'a,b'},
                                             'sort': ['2025-01-01T00:00:00Z', 1]}]}}
-        self.jobs = Jobs(dict(settings, backup_folder=temp.name, es=self.es))
+        self.jobs = Jobs(dict(settings, backup_folder=temp.name, web_settings_path=self.root / "settings.json", es=self.es))
+
+    def test_root_persistence_and_failure(self):
+        sidecar = self.jobs.sidecar
+        second = self.root / 'second'
+        second.mkdir()
+        self.jobs.set_root(str(second))
+        self.assertEqual(json.loads(sidecar.read_text()), {'output_root': str(second)})
+        self.assertEqual(Jobs(self.jobs.settings).root, second)
+        for bad in ('C:relative', str(second / '..'), str(self.root / 'missing'), '\x00', 'x' * 5000):
+            with self.subTest(bad=bad[:40]), self.assertRaises(InputError):
+                self.jobs.set_root(bad)
+        with patch('WebStorage.os.replace', side_effect=PermissionError), self.assertRaises(InputError):
+            self.jobs.set_root(str(self.root))
+        self.assertEqual(self.jobs.root, second)
+        self.assertEqual(Jobs(self.jobs.settings).root, second)
+        second.rmdir()
+        for contents in (sidecar.read_text(), '{bad'):
+            sidecar.write_text(contents)
+            jobs = Jobs(self.jobs.settings)
+            self.assertFalse(jobs.output_state()['output_ready'])
+            with self.assertRaises(InputError):
+                jobs.preview({'index': 'logs-*'})
+            self.assertTrue(jobs.set_root(str(self.root))['output_ready'])
+
+    def test_sample_headroom_and_root_guards(self):
+        from WebStorage import check_space
+        with patch('WebStorage.shutil.disk_usage', return_value=Mock(free=101)):
+            check_space(self.root, 100)
+            with self.assertRaisesRegex(InputError, 'Partial files'):
+                check_space(self.root, 102)
+        preview = self.jobs.preview({'index': 'logs-*'})
+        with patch('threading.Thread.start'):
+            ident = self.jobs.start(preview['token'])
+        with self.assertRaises(InputError):
+            self.jobs.set_root(str(self.root))
+        self.jobs.control(ident, 'pause')
+        self.jobs._export(ident)
+        self.assertEqual(self.jobs.history()[0]['state'], 'paused')
+        with self.assertRaises(InputError):
+            self.jobs.set_root(str(self.root))
+
+    def test_space_failure_at_checkpoint_and_conversion(self):
+        import errno
+        with patch('WebExports.check_space', side_effect=OSError(errno.ENOSPC, 'full')):
+            job = self.run_job(format='csv')
+        directory = Path(job['paths'][0])
+        self.assertEqual(job['state'], 'failed')
+        self.assertIn('recount the same query', job['progress'])
+        self.assertTrue(list(directory.glob('*.checkpoint')))
+        self.assertFalse((directory / 'all.checksums').exists())
+        # The only hit is already represented in the resumed checkpoint.
+        self.es.search.return_value['hits'] = {'total': 0, 'hits': []}
+        with patch('WebFiles.engine.convertCSV', side_effect=OSError(errno.ENOSPC, 'full')):
+            job = self.run_job(format='csv')
+        self.assertEqual(job['state'], 'failed')
+        self.assertTrue(list(directory.glob('*.ndjson')))
+        self.assertFalse((directory / 'all.checksums').exists())
+        self.assertEqual(self.run_job(format='csv')['state'], 'complete')
+
+    def test_registered_artifact_ranges_after_root_change(self):
+        from http.client import HTTPConnection
+        from ElasticExporterWeb import LocalServer
+        with LocalServer('127.0.0.1', 0, self.jobs.settings) as server:
+            jobs = server.jobs
+            path = self.root / 'sparse'
+            offset = (1 << 32) + 7
+            with path.open('wb') as stream:
+                stream.seek(offset)
+                stream.write(b'end')
+            job = jobs._job('test')
+            jobs.remember(job, path, 'sparse')
+            url = '/files/' + jobs.jobs[job]['files'][0]['id']
+            other = self.root / 'other'
+            other.mkdir()
+            jobs.set_root(str(other))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                def request(method, **headers):
+                    conn = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+                    try:
+                        conn.request(method, url, headers=headers)
+                        response = conn.getresponse()
+                        return response.status, response.headers, response.read(20)
+                    finally:
+                        conn.close()
+                status, headers, body = request('HEAD')
+                self.assertEqual((status, body, headers['Content-Length']), (200, b'', str(offset + 3)))
+                tag = headers['ETag']
+                for value, expected in [(f'bytes={offset}-', b'end'), ('bytes=-2', b'nd'), (f'bytes={offset}-{offset}', b'e')]:
+                    status, headers, body = request('GET', Range=value, **{'If-Range': tag})
+                    self.assertEqual((status, body), (206, expected))
+                for value in ('bytes=-0', 'bytes=4-3', 'bytes=0-1,3-4', 'bytes=' + '1'*200 + '-'):
+                    self.assertEqual(request('GET', Range=value)[0], 416)
+                replacement = self.root / 'replacement'
+                replacement.write_bytes(b'new')
+                replacement.replace(path)
+                status, headers, body = request('GET', Range='bytes=1-', **{'If-Range': tag})
+                self.assertEqual((status, body), (200, b'new'))
+                self.assertNotEqual(tag, headers['ETag'])
+            finally:
+                server.shutdown()
+                thread.join()
 
     def run_job(self, **options):
         preview = self.jobs.preview(dict(index='logs-*', name='sample', **options))

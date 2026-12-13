@@ -1,5 +1,8 @@
 """Local web jobs. Query construction, paging, conversion and file filtering use the CLI libraries."""
 
+import errno
+import json
+import shutil
 import logging
 import os
 import secrets
@@ -23,6 +26,7 @@ from WebFiles import (
 from WebFiles import filename as filename
 from WebFiles import index_name as index_name
 from WebQuery import prepare_export
+from WebStorage import RECOVERY, check_space, persist_root, validate_root
 
 
 class PauseExport(Exception):
@@ -33,6 +37,19 @@ class Jobs:
     def __init__(self, settings):
         self.settings = settings
         self.root = Path(settings["backup_folder"]).resolve()
+        self.sidecar = Path(settings.get("web_settings_path", Path(__file__).with_name("web-settings.json")))
+        self.output_warning = ""
+        try:
+            with self.sidecar.open(encoding="utf-8") as file:
+                value = json.load(file)["output_root"]
+            self.root = validate_root(value)
+            if str(self.root) != value:
+                raise InputError("Saved output folder changed.")
+        except FileNotFoundError:
+            if os.path.lexists(self.sidecar):
+                self.output_warning = "Saved output folder unavailable. Choose a writable output folder."
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            self.output_warning = "Cannot use saved output settings. Choose a writable output folder."
         self.lock = threading.RLock()
         self.active = threading.Lock()
         self.previews = {}
@@ -192,22 +209,59 @@ class Jobs:
         )
         return {k: self.settings[k] for k in keys.split()}
 
-    def preview(self, data):
-        s, folder, counts = prepare_export(self.settings, self.es(), data)
-        token = secrets.token_urlsafe(18)
+    def output_state(self):
         with self.lock:
+            free, warning = None, self.output_warning
+            if not warning:
+                try:
+                    if validate_root(str(self.root)) != self.root:
+                        raise InputError("Output folder changed.")
+                    free = shutil.disk_usage(self.root).free
+                except (OSError, RuntimeError, ValueError):
+                    warning = "Output folder unavailable. Choose a writable output folder."
+            return dict(output_root=str(self.root), output_free_bytes=free,
+                        output_warning=warning, output_ready=not warning)
+
+    def require_output(self):
+        state = self.output_state()
+        if not state["output_ready"]:
+            raise InputError(state["output_warning"])
+        return state
+
+    def set_root(self, value):
+        with self.lock:
+            if self.active.locked() or self.pending:
+                raise InputError("Finish running or paused jobs before changing output folder.")
+            try:
+                root = validate_root(value)
+                shutil.disk_usage(root)
+                persist_root(self.sidecar, root)
+            except (OSError, RuntimeError) as exc:
+                raise InputError("Cannot access output folder or save output settings.") from exc
+            self.root, self.output_warning = root, ""
+            self.previews.clear()
+            return self.output_state()
+
+    def preview(self, data):
+        with self.lock:
+            state = self.require_output()
+            s, folder, counts = prepare_export(self.settings, self.es(), data)
+            s["web_root"] = self.root
+            paths = [str(export_directory(self.root, folder, self.session, index, s, create=False)) for index in counts]
+            token = secrets.token_urlsafe(18)
             now = monotonic()
             self.previews = {k: v for k, v in self.previews.items() if v[0] > now}
             if len(self.previews) >= 32:
                 self.previews.pop(next(iter(self.previews)))
-            self.previews[token] = (now + 600, s, folder, counts)
+            self.previews[token] = (now + 600, s, folder, counts, paths)
         return dict(
             token=token,
             counts=counts,
             total=sum(counts.values()),
             query=s["query_filter"],
             warning=s.get("field_warning"),
-            name=s["output_name"],
+            name=s["output_name"], output_paths=list(paths), output_root=state["output_root"],
+            output_free_bytes=state["output_free_bytes"],
         )
 
     def _job(self, label):
@@ -217,14 +271,15 @@ class Jobs:
             for item in old["files"]:
                 self.files.pop(item["id"], None)
         self.jobs[ident] = dict(
-            id=ident, label=label, state="running", progress="", rows=[], files=[]
+            id=ident, label=label, state="running", progress="", rows=[], files=[], paths=[]
         )
         return ident
 
     def remember(self, ident, path, label):
         fid = secrets.token_urlsafe(15)
-        self.files[fid] = path
-        self.jobs[ident]["files"].append(dict(id=fid, name=path.name, label=label))
+        self.files[fid] = (self.root, path)
+        self.jobs[ident]["files"].append(dict(id=fid, name=path.name, label=label,
+                                              size=path.stat().st_size, path=str(path)))
 
     def start(self, token):
         with self.lock:
@@ -233,7 +288,8 @@ class Jobs:
                 raise InputError(
                     "Preview expired or already used. Count matches again."
                 )
-            _, s, folder, counts = preview
+            self.require_output()
+            _, s, folder, counts, paths = preview
             if self.session is None or s["es"] is not self.session["client"]:
                 raise InputError("Cluster changed. Count matches again.")
             if self.pending or not self.active.acquire(False):
@@ -244,7 +300,7 @@ class Jobs:
             ident = self._job(s["output_name"])
             supported = bool(s["TimeSeries"] and s.get("resume", True))
             self.jobs[ident].update(
-                pause_supported=supported,
+                paths=list(paths), pause_supported=supported,
                 pause_reason=""
                 if supported
                 else "Pause requires TimeSeries and resume checkpoints.",
@@ -338,9 +394,19 @@ class Jobs:
                     check_pause()
                     job["progress"] = "Checking " + index
 
-                directory = export_directory(self.root, folder, active, index, base)
+                directory = export_directory(base["web_root"], folder, active, index, base)
+                raw = directory / (base["FileNameOther"] + ".ndjson")
+                estimate = None
 
                 def progress(done, total, line):
+                    nonlocal estimate
+                    written = raw.stat().st_size if raw.exists() else 0
+                    if estimate is None and done:
+                        estimate = (written * matched + done - 1) // done
+                    projected = max(estimate or 0, written)
+                    check_space(directory, projected - written + (2 * projected if base["export-csv"] else 0))
+                    if estimate is not None:
+                        line += f" · NDJSON estimate: {estimate:,} bytes (not guaranteed)"
                     with self.lock:
                         row["exported"] = done
                         job["progress"] = line
@@ -355,7 +421,7 @@ class Jobs:
                     base,
                     index_name=index,
                     fullpath=str(directory),
-                    on_progress=progress,
+                    on_progress=progress, before_conversion=check_space,
                     page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
                 with output_lock(directory):
@@ -377,6 +443,8 @@ class Jobs:
                 self.active.release()
             return
         except (Exception, SystemExit) as exc:
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                exc = InputError(RECOVERY)
             with self.lock:
                 job["state"] = "failed"
                 if job["rows"] and job["rows"][-1]["state"] == "running":
@@ -396,10 +464,10 @@ class Jobs:
 
     def artifact(self, ident):
         with self.lock:
-            path = self.files.get(ident)
+            root, path = self.files.get(ident, (None, None))
         if (
             not path
-            or inside(self.root, *path.relative_to(self.root).parts) != path
+            or inside(root, *path.relative_to(root).parts) != path
             or not path.is_file()
             or path.stat().st_nlink != 1
         ):
@@ -407,9 +475,11 @@ class Jobs:
         return path
 
     def filter(self, stream, length, data, existing=None):
-        source = self.artifact(existing) if existing else None
-        if not self.active.acquire(False):
-            raise InputError("Another job is running.")
+        with self.lock:
+            self.require_output()
+            source = self.artifact(existing) if existing else None
+            if not self.active.acquire(False):
+                raise InputError("Another job is running.")
         try:
             output, scanned, kept = filter_output(
                 self.root, source, stream, length, data
@@ -417,7 +487,7 @@ class Jobs:
             with self.lock:
                 ident = self._job(output.stem)
                 self.jobs[ident].update(
-                    state="complete", progress=f"Scanned {scanned:,} · kept {kept:,}"
+                    state="complete", paths=[str(output.parent)], progress=f"Scanned {scanned:,} · kept {kept:,}"
                 )
                 self.remember(ident, output, "Filtered file")
             return ident
