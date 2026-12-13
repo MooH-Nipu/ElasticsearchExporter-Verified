@@ -2,22 +2,6 @@
 
 Export Elasticsearch documents to NDJSON or CSV from a local browser or from the existing CLI. Both use the same query builder, PIT pagination and output engine.
 
-## Features
-
-- Local browser workspace: connection form, index and field discovery, query builder, count preview, progress, and downloads
-- Three-tab dark workspace (Export, Results, Filter a file) that stays usable at 390 px
-- Elasticsearch index discovery with grouped wildcard choices such as `hids-*`
-- Interactive WIB (`UTC+7`) time range converted to UTC for Elasticsearch
-- Command-line date, output-name, document-filter, and source-field selection
-- Optional Elasticsearch-side exact field filtering through `_field_caps`
-- PIT + `search_after` pagination with configurable page size, timeout, and delay
-- Per-page checkpointing so an interrupted export resumes instead of restarting
-- One-line progress bar with percentage, count, throughput, and a windowed ETA
-- NDJSON or flattened CSV output
-- Exported timestamp conversion to a configured UTC offset
-- Per-file SHA-1 checksum metadata for NDJSON and final count verification
-- Standalone streaming filter for existing CSV and NDJSON exports
-
 ## Requirements
 
 - Python 3.9+
@@ -57,28 +41,7 @@ cp .env.example .env
 
 Both interfaces read the same `.env`. The CLI needs one; the web UI does not, because its first screen asks for the cluster URL and credentials. A `.env` is still the fastest way in when it is already filled.
 
-Copy `.env.example` to `.env`, then edit it:
-
-```dotenv
-ELASTICSEARCH_URL=https://192.168.31.1:9200
-ELASTICSEARCH_USERNAME=elastic
-ELASTICSEARCH_PASSWORD=change-me
-ELASTICSEARCH_INDEX=
-PROMPT_FIELD_FILTER=false
-BACKUP_FOLDER=exported
-OUTPUT_FORMAT=json
-OUTPUT_NAME=
-PROMPT_TIME_RANGE=true
-LOCAL_UTC_OFFSET=7
-EXPORT_UTC_OFFSET=7
-PAGE_SIZE=2000
-REQUEST_TIMEOUT=120
-PAGE_DELAY=0.05
-RESUME=true
-PIT_KEEPALIVE=5m
-```
-
-`.env` is ignored by Git. Never commit real credentials.
+For CLI setup, copy `.env.example` to `.env` and fill its connection values. Git ignores `.env`; never commit real credentials. Other settings and defaults:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -200,16 +163,7 @@ Only `y` or `yes` starts export. Blank input or any other answer cancels before 
 
 ### CLI overrides
 
-```powershell
-python .\ElasticExporterCLI.py `
-  --index="another-index" `
-  --backup-folder="another-export" `
-  --start="2026-07-01 00:00:00" `
-  --end="2026-07-01 23:59:59" `
-  --output-name="incident-july"
-```
-
-Available options:
+Flags override the matching configuration values:
 
 ```text
 --index=<indexname>             Override ELASTICSEARCH_INDEX
@@ -442,7 +396,15 @@ web/app.js                 Browser logic: API calls, query builder, job polling,
 web/app.css                Dark theme, responsive layout, focus and status styles
 ElasticExporterCLI.py      Interactive CLI and query construction
 ElasticExporterSettings.py  .env loading, TLS, and client settings
-ElasticExporter.py          PIT export, progress, output, checksum, and CSV logic
+ElasticExporter.py          Public export entry points and CLI orchestration
+ExportSearch.py             PIT paging, timestamp/ID recovery and progress
+ExportArtifacts.py          Checkpoints, checksums and CSV conversion
+ExportSource.py             Projection and timestamp conversion
+ExportLog.py                Console status and cleanup warnings
+WebFiles.py                 Output paths, artifact publication and offline filtering
+WebStorage.py               Folder preference, file identity and disk-space estimates
+WebQuery.py                 Bounded query syntax and export-option validation
+web/transfer.js             Browser streaming and byte-range recovery
 FilterExport.py             Streaming post-export filter
 test_exporter.py            Exporter and configuration tests
 test_filter_export.py       Post-filter tests
