@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from ExportArtifacts import LoadCheckpoint
+from ElasticExporter import CalcChecksum
 from WebFiles import InputError, finish_export, inside, output_lock
 
 RECOVERY = "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
@@ -115,10 +116,44 @@ def checkpoint_stamp(directory, name):
             and type(state["lines"]) is int
             and 0 <= state["lines"] <= stats[0].st_size
         ):
+            with raw.open("rb") as file:
+                for _ in range(state["lines"]):
+                    if not file.readline().endswith(b"\n"):
+                        return None
             return tuple(map(identity, stats))
     except (OSError, ValueError):
         pass
     return None
+
+
+def recovery(directory, settings):
+    name = settings["FileNameOther"]
+    check = directory / (name + ".checksums")
+    manifest = directory / "all.checksums"
+    if check.exists() or manifest.exists():
+        try:
+            meta = json.loads(check.read_text(encoding="utf-8"))
+            if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != meta:
+                raise ValueError("manifest mismatch")
+            artifact, record = next(iter(meta.items()))
+            if artifact not in (name + ".ndjson", name + ".csv") or len(meta) != 1:
+                raise ValueError("invalid artifact")
+            path = directory / artifact
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (record["sha1"], record["size"]) != CalcChecksum(str(path)):
+                raise ValueError("invalid checksum")
+            return {"state": "complete", "saved": record["events"]}, None
+        except (OSError, ValueError, KeyError, TypeError, StopIteration):
+            return {"state": "blocked", "saved": 0, "message": "Saved export failed validation. Preserve it and choose a new output name."}, None
+    stamp = checkpoint_stamp(directory, name)
+    if stamp and settings["TimeSeries"] and settings.get("resume", True):
+        cursor = directory / (name + ".ndjson.checkpoint")
+        saved = LoadCheckpoint(cursor)
+        if saved and checkpoint_stamp(directory, name) == stamp:
+            return {"state": "resume", "saved": saved["lines"]}, stamp
+    if any(directory.glob(name + ".*")):
+        return {"state": "blocked", "saved": 0, "message": "Partial output has no usable checkpoint. Preserve it and choose a new output name."}, None
+    return {"state": "fresh", "saved": 0}, None
 
 
 def checked_artifact(record, opened=None):
@@ -152,9 +187,13 @@ def export_row(settings, matched, expected, on_checkpoint):
     with output_lock(directory):
         name = settings["FileNameOther"]
         if expected is not None and checkpoint_stamp(directory, name) != expected:
+            on_checkpoint(None)
             raise InputError(
                 "Checkpoint or partial output changed. No files overwritten; inspect the saved files before starting again."
             )
+        status, stamp = recovery(directory, settings)
+        if status["state"] == "blocked" or expected is None and stamp is not None:
+            raise InputError("Saved output changed. No files overwritten; count again.")
         try:
             return finish_export(settings, directory, matched)
         except (Exception, SystemExit):

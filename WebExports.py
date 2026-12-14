@@ -29,6 +29,7 @@ from WebStorage import (
     identity,
     load_root,
     page_monitor,
+    recovery,
     select_root,
     storage_state,
 )
@@ -44,6 +45,7 @@ class Jobs:
         self.root, self.sidecar, self.output_warning = load_root(settings)
         self.lock = threading.RLock()
         self.active = threading.Lock()
+        self.epoch = 0
         self.previews = {}
         self.jobs = {}
         self.pending = {}
@@ -149,6 +151,7 @@ class Jobs:
             raise InputError("Finish running or paused jobs before changing cluster.")
 
     def _forget_recovery(self):
+        self.epoch += 1
         for ident in self.resumable:
             self.jobs[ident].update(
                 can_resume=False,
@@ -199,12 +202,18 @@ class Jobs:
     def preview(self, data):
         with self.lock:
             state = self.require_output()
-            s, folder, counts = prepare_export(self.settings, self.es(), data)
-            s["web_root"] = self.root
-            paths = [
-                str(export_directory(folder, self.session, index, s))
-                for index in counts
-            ]
+            client = self.es()
+            session, root, epoch = self.session, self.root, self.epoch
+            settings = dict(self.settings)
+        s, folder, counts = prepare_export(settings, client, data)
+        s["web_root"] = root
+        directories = {index: export_directory(folder, session, index, s) for index in counts}
+        recovered = {index: recovery(path, s) for index, path in directories.items()}
+        s["web_checkpoints"] = {index: stamp for index, (_, stamp) in recovered.items()}
+        paths = list(map(str, directories.values()))
+        with self.lock:
+            if self.session is not session or self.root != root or self.epoch != epoch:
+                raise InputError("Cluster or output folder changed. Count matches again.")
             token = secrets.token_urlsafe(18)
             now = monotonic()
             self.previews = {k: v for k, v in self.previews.items() if v[0] > now}
@@ -213,6 +222,7 @@ class Jobs:
             self.previews[token] = (now + 600, s, folder, counts, paths)
         return dict(
             token=token,
+            recovery={index: status for index, (status, _) in recovered.items()},
             counts=counts,
             total=sum(counts.values()),
             query=s["query_filter"],
@@ -295,6 +305,8 @@ class Jobs:
             raise
 
     def control(self, ident, action):
+        if action == "resume":
+            return self._resume(ident)
         with self.lock:
             if (
                 not isinstance(ident, str)
@@ -303,9 +315,6 @@ class Jobs:
             ):
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
-            if action == "resume" and (job["state"] == "paused" or job["can_resume"]):
-                self._resume(ident, job)
-                return deepcopy(job)
             pending_states = ("running", "pausing", "paused")
             if ident not in self.pending or job["state"] not in pending_states:
                 raise InputError("This job has finished.")
@@ -319,57 +328,71 @@ class Jobs:
                 raise InputError("Wait for the current page to finish.")
             return deepcopy(job)
 
-    def _resume(self, ident, job):
-        interrupted = job["state"] == "failed"
-        context, checkpoint = self.resumable.get(ident) or (self.pending[ident], None)
-        base, _, counts, event, session = context
-        if (interrupted and self.pending) or not self.active.acquire(False):
-            raise InputError("Another job is running or paused.")
+    def _resume(self, ident):
+        with self.lock:
+            if not isinstance(ident, str) or ident not in self.jobs:
+                raise InputError("Unknown job or action.")
+            job = self.jobs[ident]
+            if job["state"] != "paused" and not job["can_resume"]:
+                raise InputError("Wait for the current page to finish." if job["state"] == "pausing" else "This job has finished.")
+            interrupted = job["state"] == "failed"
+            context, checkpoints = self.resumable.get(ident) or (self.pending[ident], {})
+            base, _, counts, event, session = context
+            if (interrupted and self.pending) or not self.active.acquire(False):
+                raise InputError("Another job is running or paused.")
+            epoch = self.epoch
+            retry = {r["index"] for r in job["rows"] if r["state"] == "paused" or r["state"] == "failed" and r["index"] in checkpoints}
         changed = False
         try:
-            changed = (
-                self.session is not session
-                or self.root != base["web_root"]
-                or any(
-                    number_of(base["es"], n, base["query_filter"]) != c
-                    for n, c in counts.items()
-                )
-            )
-            if changed:
-                raise InputError("Cluster or match count changed.")
+            changed = any(number_of(base["es"], n, base["query_filter"]) != counts[n] for n in retry)
+            with self.lock:
+                changed = changed or self.session is not session or self.root != base["web_root"] or self.epoch != epoch
+                if changed:
+                    raise InputError("Cluster or match count changed.")
         except BaseException as exc:
-            self.pending.pop(ident, None)
-            for row in job["rows"]:
-                if row["state"] == "paused":
-                    row["state"] = "failed"
-            if checkpoint is not None and not changed:
-                job["can_resume"] = True
-                message = "Cannot recheck the match count. Partial files kept; restore the connection and click Resume export again."
-            else:
-                self.resumable.pop(ident, None)
-                job["can_resume"] = False
-                message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
-            job.update(state="failed", progress=message)
-            self.active.release()
+            with self.lock:
+                self.pending.pop(ident, None)
+                for row in job["rows"]:
+                    if row["state"] == "paused":
+                        row["state"] = "failed"
+                if checkpoints and not changed:
+                    self.resumable[ident] = (context, checkpoints)
+                    message = "Cannot recheck the match count. Partial files kept; restore the connection and click Resume export again."
+                else:
+                    self.resumable.pop(ident, None)
+                    message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
+                job.update(state="failed", can_resume=bool(checkpoints) and not changed, progress=message)
+                self.active.release()
             if isinstance(exc, Exception):
                 raise InputError(message) from exc
             raise
-        self.resumable.pop(ident, None)
-        event.clear()
-        for row in job["rows"]:
-            if row["state"] == "failed":
-                row["state"] = "pending"
-        job.update(state="running", can_resume=False, progress="")
-        self.pending[ident] = context
-        self._launch(ident, checkpoint)
+        with self.lock:
+            self.resumable.pop(ident, None)
+            event.clear()
+            for row in job["rows"]:
+                if row["index"] in retry:
+                    row.update(state="pending", can_resume=False, error="")
+            job.update(state="running", can_resume=False, progress="")
+            self.pending[ident] = context
+            self._launch(ident, checkpoints)
+            return deepcopy(job)
 
     def _export(self, ident, checkpoint=None):
         base, folder, counts, event, active = self.pending[ident]
 
+        checkpoints = dict(checkpoint if checkpoint is not None else base.get("web_checkpoints", {}))
+
         def keep(stamp):
-            if stamp is not None:
-                with self.lock:
-                    self.resumable[ident] = (self.pending[ident], stamp)
+            with self.lock:
+                if stamp is not None:
+                    checkpoints[index] = stamp
+                else:
+                    checkpoints.pop(index, None)
+                saved = {n: value for n, value in checkpoints.items() if value is not None}
+                if saved:
+                    self.resumable[ident] = (self.pending[ident], saved)
+                else:
+                    self.resumable.pop(ident, None)
 
         def check_pause(delay=0):
             if event.wait(delay):
@@ -393,24 +416,39 @@ class Jobs:
                     before_conversion=check_space,
                     page_delay=0 if job["pause_supported"] else base["page_delay"],
                 )
-                exported, state, artifacts = export_row(
-                    settings, matched, checkpoint, keep
-                )
-                checkpoint = None
+                try:
+                    exported, state, artifacts = export_row(
+                        settings, matched, checkpoints.get(index), keep
+                    )
+                except PauseExport:
+                    raise
+                except (Exception, SystemExit) as exc:
+                    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                        exc = InputError(RECOVERY)
+                    with self.lock:
+                        message = str(exc) if isinstance(exc, InputError) else "Export interrupted. Check cluster access and disk space."
+                        can_resume = checkpoints.get(index) is not None
+                        if not can_resume:
+                            message += " No usable checkpoint. Count and start again."
+                        row.update(state="failed", error=message, can_resume=can_resume)
+                    continue
+                keep(None)
                 with self.lock:
-                    row.update(exported=exported, state=state)
+                    row.update(exported=exported, state=state, can_resume=False, error="")
                     self._remember_artifacts(ident, index, artifacts)
             with self.lock:
+                job["can_resume"] = ident in self.resumable
+                job["progress"] = next((r["error"] for r in job["rows"] if r.get("error")), job["progress"])
                 job["state"] = (
+                    "failed" if any(r["state"] == "failed" for r in job["rows"]) else
                     "mismatch"
                     if any(r["state"] == "mismatch" for r in job["rows"])
                     else "complete"
                 )
         except PauseExport:
             with self.lock:
-                if ident not in self.resumable:
-                    keep(checkpoint)
-                job["rows"][-1]["state"] = "paused"
+                keep(checkpoints.get(index))
+                job["rows"][position]["state"] = "paused"
                 job.update(state="paused", progress="Paused at a safe page boundary.")
                 self.active.release()
             return

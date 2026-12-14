@@ -211,7 +211,7 @@ def apply_advanced(settings, advanced):
         settings[key] = value
 
 
-def apply_expression(settings, expression, start, end):
+def apply_expression(settings, expression, start, end, caps=None):
     if start and end:
         bounds = [
             datetime.fromisoformat(
@@ -224,7 +224,8 @@ def apply_expression(settings, expression, start, end):
     if not (expression or start or end):
         return
     try:
-        caps = cli.searchable_field_capabilities(settings["es"], settings["index_name"])
+        if caps is None:
+            caps = cli.searchable_field_capabilities(settings["es"], settings["index_name"])
     except Exception as exc:
         raise ValueError(
             "Cannot validate query or timestamp fields. Check field metadata access for this index."
@@ -264,6 +265,7 @@ def prepare_export(settings, client, data):
         or "index"
     )
     name = filename(data.get("name") or settings.get("output_name") or slug)
+    name = filename(re.sub(r"\.(ndjson|csv)$", "", name, flags=re.I))
     if name.lower() == "all":
         name = "all-documents"  # all.checksums is the aggregate manifest, not a group file.
     folder = filename(data["folder"]) if data.get("folder") else "exports"
@@ -294,8 +296,24 @@ def prepare_export(settings, client, data):
     }
     try:
         apply_advanced(s, data.get("advanced", {}))
-        apply_expression(s, short(data.get("query", ""), 8192), start, end)
-        cli.apply_cli_query_options(s, opts, interactive=False)
+        expression = short(data.get("query", ""), 8192)
+        filters = cli.parse_filter_specs(opts["--filter"])
+        excludes = cli.parse_filter_specs(opts["--exclude-filter"])
+        caps = None
+        if expression or start or end or filters or excludes:
+            try:
+                caps = cli.searchable_field_capabilities(client, index)
+            except Exception as exc:
+                if expression or start or end:
+                    raise ValueError("Cannot validate query or timestamp fields. Check field metadata access for this index.") from exc
+                caps = []
+                s["field_warning"] = "Field discovery unavailable; using manual field matching."
+        apply_expression(s, expression, start, end, caps)
+        cli.apply_cli_query_options(s, dict(opts, **{"--filter": [], "--exclude-filter": []}), interactive=False)
+        if filters:
+            s["query_filter"] = cli.add_field_filters(s["query_filter"], filters, logic=opts["--filter-logic"].lower(), fields=caps)
+        if excludes:
+            s["query_filter"] = cli.add_exclude_filters(s["query_filter"], excludes, fields=caps)
         apply_exclusive_end(s, data.get("end_exclusive", False), start, end)
         cli.apply_cli_output_options(s, opts)
         exact = data.get("exact_source", False)
