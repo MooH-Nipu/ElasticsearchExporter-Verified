@@ -128,6 +128,12 @@ font:11.5px/1.6 var(--mono);overflow:auto;max-height:320px}
 .actions .primary{width:100%}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.entry{min-width:0;overflow-wrap:anywhere}
+.entry>a{display:inline-block;padding:7px 10px;border:1px solid var(--line2);border-radius:6px;margin:8px 8px 0 0}
+.entry .fileDetails{margin-bottom:0}
+.entry .filePath{margin-top:10px;overflow-wrap:anywhere}
+#recovery{white-space:pre-line;margin:10px 0;color:var(--amber);overflow-wrap:anywhere}
+#showEarlier{margin-top:12px}
 .artifactPath, #plannedRoot, #rootStatus, .entry span { overflow-wrap: anywhere; }
 .artifactPath, .deviceCopy { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:start; margin-top:10px; }
 .artifactPath code, .deviceCopy span { min-width:0; overflow-wrap:anywhere; }

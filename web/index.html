@@ -94,14 +94,14 @@
     </form>
     <p class="statusline" id="queryStatus" role="status"></p>
     <section id="review" hidden aria-live="polite">
-      <h3>Review before export</h3><strong id="count"></strong><p class="written">Nothing has been written yet.</p><p id="plannedRoot"></p><div id="plannedPaths"></div><ul id="breakdown"></ul>
+      <h3>Review before export</h3><strong id="count"></strong><p class="written">Nothing has been written yet.</p><p id="plannedRoot"></p><div id="plannedPaths"></div><p id="recovery"></p><ul id="breakdown"></ul>
       <details><summary>Elasticsearch query</summary><pre id="dsl"></pre></details>
     </section>
   </section>
 
   <section class="panel" id="jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
     <div class="head"><div><p class="eyebrow">This session</p><h2>Results</h2></div><p>Saved on the exporter machine. Downloads are optional.</p></div>
-    <p id="deviceHelp">Save to this device copies a completed file to a browser-selected folder. Keep this tab open during copying; an unfinished copy must restart after reload. Completed copies and exporter originals stay on disk.</p><p class="statusline" id="jobStatus" role="status"></p><div id="jobList"></div>
+    <details><summary>Pause, recovery and device saving</summary><p>Pause finishes the current page and saves a checkpoint. Resume continues the job. After a server restart, count the same query to recover saved output.</p><p id="deviceHelp">Save to this device copies a completed file to a browser-selected folder. Keep this tab open during copying; an unfinished copy must restart after reload. Completed copies and exporter originals stay on disk.</p></details><p class="statusline" id="jobStatus" role="status"></p><div id="jobList"></div><button type="button" id="showEarlier" hidden>Show earlier results</button>
   </section>
 
   <section class="panel" id="files" role="tabpanel" aria-labelledby="tab-files" hidden>

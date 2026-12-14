@@ -6,7 +6,7 @@ const number = n => n.toLocaleString();
 const numeric = ['page_size', 'page_delay', 'request_timeout', 'local_utc_offset', 'export_utc_offset'];
 let token = '', previewToken = '', revision = 0, fieldRequest = 0, indexRequest = 0, catalog = [], jobSnapshot = '', pollTimer, fieldTimer;
 let defaultTimestamp = '@timestamp', defaultTimeSeries = true;
-let fieldsLoading = false, exportBusy = false;
+let fieldsLoading = false, exportBusy = false, recoveryBlocked = false, starting = false;
 const selectedIndex = () => ($('index').value === ':custom' ? $('customIndex').value : $('index').value).trim();
 
 async function api(path, body, upload = false) {
@@ -17,7 +17,7 @@ async function api(path, body, upload = false) {
   }, body: upload ? body : JSON.stringify(body)});
   const response = await fetch(path, options);
   const data = await response.json();
-  if (!response.ok) throw Error(data.error || `Request failed (${response.status}).`);
+  if (!response.ok) throw Object.assign(Error(data.error || `Request failed (${response.status}).`), {status: response.status});
   return data;
 }
 function setSession(session) {
@@ -35,7 +35,8 @@ function setSession(session) {
 }
 function invalidate() {
   revision++;
-  previewToken = '';
+  previewToken = ''; recoveryBlocked = false;
+  text('run', 'Start export');
   $('run').disabled = true;
   $('review').hidden = true;
   text('queryStatus', '');
@@ -226,7 +227,9 @@ function artifactControl(job, f) {
 }
 function jobCard(job) {
   const card = el('article', ''); card.className = 'entry'; card.dataset.state = job.state;
-  card.append(el('h3', `${job.label} · ${job.state}`));
+  card.dataset.jobId = job.id;
+  const status = {running:'Exporting', pausing:'Pausing', paused:'Paused', complete:'Verified', mismatch:'Count mismatch', failed:'Stopped — failed'}[job.state] || job.state;
+  card.append(el('h3', `${job.label} · ${status}`));
   if (job.progress) card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
   const interrupted = job.state === 'failed' && job.can_resume === true;
   const resumable = job.state === 'paused' || interrupted;
@@ -238,25 +241,63 @@ function jobCard(job) {
       try { await api('/api/control', {id: job.id, action: resumable ? 'resume' : 'pause'}); await refreshJobs(); }
       catch (err) { await refreshJobs(); text('jobStatus', err.message); button.disabled = false; }
     };
-    card.append(button, el('p', interrupted ? 'Export interrupted. Resume continues this job from its saved checkpoint.' : job.pause_supported ? 'Pause finishes the current page and saves its checkpoint. Resume continues this job. Paused jobs do not survive a server restart; count the same query to recover.' : 'Pause needs time-series mode and checkpoint resume enabled.'));
+    card.append(button);
+    if (!job.pause_supported && !interrupted) card.append(el('p', 'Pause requires time-series mode and checkpoint resume.'));
   }
-  for (const r of job.rows) card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}`));
-  for (const path of job.paths || []) card.append(pathRow(path));
+  if (job.error) card.append(el('p', job.error));
+  for (const r of job.rows) {
+    card.append(el('div', `${r.index} — ${number(r.exported)} / ${number(r.matched)} · ${r.state}${r.error ? ` · ${r.error}` : ''}`));
+    if (r.state === 'failed' && !r.can_resume && !job.can_resume && !r.exported) card.append(el('p', 'Nothing was written for this target. Count and start again.'));
+  }
+  const directories = new Set(job.paths || []);
+  for (const f of job.files) if (f.path) directories.add(f.path.replace(/[\\/][^\\/]+$/, ''));
+  for (const path of directories) card.append(pathRow(path));
+  const files = el('details', ''); files.className = 'fileDetails'; files.append(el('summary', 'Files · paths, checksums and device saving'));
   for (const f of job.files) {
-    const a = el('a', `${f.label}: ${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name; card.append(a); if (f.path && !job.paths?.includes(f.path)) card.append(pathRow(f.path)); card.append(artifactControl(job, f));
+    const a = el('a', `Download ${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name;
+    const data = /\.(csv|ndjson|jsonl|json)$/i.test(f.name);
+    (data ? card : files).append(a);
+    const detail = el('div', `${f.label}: ${f.path || f.name}`); detail.className = 'filePath'; files.append(detail, artifactControl(job, f));
   }
+  if (job.files.length) card.append(files);
   return card;
 }
-let historyRequest = 0;
+let historyRequest = 0, showEarlier = false;
+const jobCards = new Map();
+function renderJobs(jobs) {
+  const ids = new Set(jobs.map(j => j.id));
+  for (const [id, entry] of jobCards) if (!ids.has(id)) { entry.card.remove(); jobCards.delete(id); }
+  jobs.forEach((job, index) => {
+    const signature = JSON.stringify(job), previous = jobCards.get(job.id);
+    let card = previous?.card;
+    // ponytail: defer a focused card's patch until focus leaves; never interrupt a download or device copy.
+    if (!previous || (signature !== previous.signature && !card.contains(document.activeElement))) {
+      const replacement = jobCard(job);
+      if (card) {
+        replacement.querySelectorAll('details').forEach((d, i) => { d.open = card.querySelectorAll('details')[i]?.open || false; });
+        card.replaceWith(replacement);
+      } else $('jobList').append(replacement);
+      card = replacement; jobCards.set(job.id, {card, signature});
+    }
+    if (previous && signature !== previous.signature && card.contains(document.activeElement)) {
+      card.onfocusout = () => queueMicrotask(() => renderJobs(jobs));
+    }
+    if ($('jobList').children[index] !== card) $('jobList').insertBefore(card, $('jobList').children[index] || null);
+    card.hidden = !showEarlier && index >= 10 && !['running', 'pausing', 'paused'].includes(job.state) && !card.contains(document.activeElement);
+  });
+  $('showEarlier').hidden = jobs.length <= 10;
+  $('showEarlier').textContent = showEarlier ? 'Show recent results' : `Show earlier results (${jobs.length - 10})`;
+  $('showEarlier').setAttribute('aria-expanded', String(showEarlier));
+  $('showEarlier').onclick = () => { showEarlier = !showEarlier; renderJobs(jobs); };
+}
 async function refreshJobs() {
   const seq = ++historyRequest; clearTimeout(pollTimer);
   try {
     const jobs = await api('/api/jobs'); if (seq !== historyRequest) return;
     const snapshot = JSON.stringify(jobs);
+    renderJobs(jobs);
     if (snapshot !== jobSnapshot) {
-      const focusedJob = document.activeElement?.dataset.job;
-      $('jobList').replaceChildren(...jobs.map(jobCard)); jobSnapshot = snapshot;
-      if (focusedJob) [...$('jobList').querySelectorAll('button')].find(b => b.dataset.job === focusedJob && !b.disabled)?.focus({preventScroll: true});
+      jobSnapshot = snapshot;
       const before = $('source').value, choices = [new Option('Upload a file', '')];
       for (const j of jobs) for (const f of j.files) if (/\.(csv|ndjson|jsonl|json)$/i.test(f.name)) choices.push(new Option(`${j.label} / ${f.label}: ${f.name}`, f.id));
       $('source').replaceChildren(...choices); if (choices.some(o => o.value === before)) $('source').value = before; syncSource();
@@ -264,7 +305,7 @@ async function refreshJobs() {
     const busy = jobs.some(j => ['running', 'pausing'].includes(j.state));
     exportBusy = jobs.some(j => ['running', 'pausing', 'paused'].includes(j.state));
     $('saveRoot').disabled = exportBusy || savingRoot;
-    $('run').disabled = !previewToken || exportBusy || !outputReady || savingRoot;
+    $('run').disabled = !previewToken || exportBusy || !outputReady || savingRoot || recoveryBlocked || starting;
     $('disconnect').disabled = exportBusy;
     text('jobStatus', busy ? 'Export in progress…' : exportBusy ? 'Export paused. Resume it below before starting another job.' : jobs.length ? '' : 'No jobs yet. Your exports and filtered files will appear here.');
     if (busy) pollTimer = setTimeout(refreshJobs, 650);
@@ -334,18 +375,22 @@ $('export').onsubmit = async e => {
     text('dsl', JSON.stringify(p.query, null, 2)); text('queryStatus', p.warning || 'Count complete. Nothing has been written.');
     text('plannedRoot', `Exporter folder: ${p.output_root} · Free space: ${bytes(p.output_free_bytes)}`);
     $('plannedPaths').replaceChildren(...(p.output_paths || []).map(pathRow));
-    $('review').hidden = false; $('run').disabled = exportBusy || !outputReady || savingRoot;
+    const recovery = Object.entries(p.recovery || {});
+    recoveryBlocked = recovery.some(([, r]) => r.state === 'blocked');
+    text('recovery', recovery.map(([index, r]) => `${index}: ${r.state === 'resume' ? `${number(r.saved)} documents saved; Starting continues this export from its checkpoint.` : r.state === 'complete' ? `${number(r.saved)} documents saved; already complete / will be skipped.` : r.state === 'blocked' ? `Blocked: ${r.message || 'Existing output cannot be safely continued.'}` : 'Starts fresh.'}`).join('\n'));
+    text('run', recovery.some(([, r]) => r.state === 'resume') ? 'Continue export' : 'Start export');
+    $('review').hidden = false; $('run').disabled = exportBusy || !outputReady || savingRoot || recoveryBlocked;
   } catch (err) { if (seq === revision) text('queryStatus', err.message); }
   finally { $('preview').disabled = false; text('preview', 'Count matches'); }
 };
 $('run').onclick = async () => {
-  if (!previewToken || exportBusy || !outputReady || savingRoot) return;
-  const approved = previewToken; previewToken = ''; $('run').disabled = true; text('run', 'Starting…');
+  if (!previewToken || exportBusy || !outputReady || savingRoot || recoveryBlocked || starting) return;
+  const approved = previewToken; starting = true; $('run').disabled = true; text('run', 'Starting…');
   try {
     await api('/api/start', {token: approved}); invalidate(); text('queryStatus', 'Export started. Follow progress in Results.');
-    selectTab('jobs'); refreshJobs();
-  } catch (err) { invalidate(); text('queryStatus', `${err.message} Count again to confirm.`); }
-  finally { text('run', 'Start export'); }
+  } catch (err) {
+    invalidate(); text('queryStatus', err.status === 400 ? `${err.message} Export did not start. Count again.` : `${err.message} Start not confirmed. Check Results before counting again; no automatic retry was sent.`);
+  } finally { starting = false; text('run', 'Start export'); selectTab('jobs'); await refreshJobs(); }
 };
 $('source').onchange = syncSource;
 $('postFilter').onsubmit = async e => {
