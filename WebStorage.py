@@ -8,7 +8,6 @@ import tempfile
 from pathlib import Path
 
 from ExportArtifacts import LoadCheckpoint
-from ElasticExporter import CalcChecksum
 from WebFiles import InputError, finish_export, inside, output_lock
 
 RECOVERY = "Insufficient disk space. Partial files and any checkpoint kept; free space and recount the same query to retry."
@@ -127,32 +126,83 @@ def checkpoint_stamp(directory, name):
 
 
 def recovery(directory, settings):
+    """Check preview state from manifest metadata; hashing and resuming happen at write time."""
     name = settings["FileNameOther"]
     check = directory / (name + ".checksums")
     manifest = directory / "all.checksums"
-    if check.exists() or manifest.exists():
-        try:
-            meta = json.loads(check.read_text(encoding="utf-8"))
-            if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != meta:
-                raise ValueError("manifest mismatch")
-            artifact, record = next(iter(meta.items()))
-            if artifact not in (name + ".ndjson", name + ".csv") or len(meta) != 1:
-                raise ValueError("invalid artifact")
-            path = directory / artifact
+    present = [p for p in (check, manifest) if p.exists()]
+    if present:
+        records = []
+        for path in present:
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (record["sha1"], record["size"]) != CalcChecksum(str(path)):
-                raise ValueError("invalid checksum")
-            return {"state": "complete", "saved": record["events"]}, None
-        except (OSError, ValueError, KeyError, TypeError, StopIteration):
-            return {"state": "blocked", "saved": 0, "message": "Saved export failed validation. Preserve it and choose a new output name."}, None
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return {
+                    "state": "blocked",
+                    "saved": 0,
+                    "message": "Saved export failed validation. Preserve it and choose a new output name.",
+                }, None
+            try:
+                with path.open(encoding="utf-8") as file:
+                    value = json.load(file)
+            except (OSError, ValueError):
+                return {
+                    "state": "blocked",
+                    "saved": 0,
+                    "message": "Saved export failed validation. Preserve it and choose a new output name.",
+                }, None
+            if not isinstance(value, dict) or len(value) != 1:
+                return {
+                    "state": "blocked",
+                    "saved": 0,
+                    "message": "Saved export failed validation. Preserve it and choose a new output name.",
+                }, None
+            artifact, record = next(iter(value.items()))
+            if (
+                artifact not in (name + ".ndjson", name + ".csv")
+                or not isinstance(record, dict)
+                or type(record.get("events")) is not int
+                or record["events"] < 0
+            ):
+                return {
+                    "state": "blocked",
+                    "saved": 0,
+                    "message": "Saved export failed validation. Preserve it and choose a new output name.",
+                }, None
+            records.append((artifact, record))
+        if len({json.dumps(item, sort_keys=True) for item in records}) != 1:
+            return {
+                "state": "blocked",
+                "saved": 0,
+                "message": "Saved export failed validation. Preserve it and choose a new output name.",
+            }, None
+        artifact, record = records[0]
+        try:
+            info = (directory / artifact).lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or record.get("size") is None
+                or record.get("sha1") is None
+            ):
+                raise ValueError("not a saved artifact")
+        except (OSError, ValueError):
+            return {
+                "state": "blocked",
+                "saved": 0,
+                "message": "Saved export failed validation. Preserve it and choose a new output name.",
+            }, None
+        return {"state": "complete", "saved": record["events"]}, None
     stamp = checkpoint_stamp(directory, name)
     if stamp and settings["TimeSeries"] and settings.get("resume", True):
-        cursor = directory / (name + ".ndjson.checkpoint")
-        saved = LoadCheckpoint(cursor)
+        saved = LoadCheckpoint(directory / (name + ".ndjson.checkpoint"))
         if saved and checkpoint_stamp(directory, name) == stamp:
             return {"state": "resume", "saved": saved["lines"]}, stamp
     if any(directory.glob(name + ".*")):
-        return {"state": "blocked", "saved": 0, "message": "Partial output has no usable checkpoint. Preserve it and choose a new output name."}, None
+        return {
+            "state": "blocked",
+            "saved": 0,
+            "message": "Partial output has no usable checkpoint. Preserve it and choose a new output name.",
+        }, None
     return {"state": "fresh", "saved": 0}, None
 
 

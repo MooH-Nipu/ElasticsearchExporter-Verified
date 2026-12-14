@@ -101,7 +101,13 @@
 
   <section class="panel" id="jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
     <div class="head"><div><p class="eyebrow">This session</p><h2>Results</h2></div><p>Saved on the exporter machine. Downloads are optional.</p></div>
-    <details><summary>Pause, recovery and device saving</summary><p>Pause finishes the current page and saves a checkpoint. Resume continues the job. After a server restart, count the same query to recover saved output.</p><p id="deviceHelp">Save to this device copies a completed file to a browser-selected folder. Keep this tab open during copying; an unfinished copy must restart after reload. Completed copies and exporter originals stay on disk.</p></details><p class="statusline" id="jobStatus" role="status"></p><div id="jobList"></div><button type="button" id="showEarlier" hidden>Show earlier results</button>
+    <p class="statusline" id="jobStatus" role="status"></p>
+    <div id="jobList"></div>
+    <button type="button" id="showEarlier" aria-controls="jobList" hidden>Show earlier results</button>
+    <details><summary>Recovery and device saving</summary>
+      <p>Pause saves the current page. Resume skips verified indexes. After restarting, count the same query with the original time bounds and output settings.</p>
+      <p id="deviceHelp">Keep this tab open until the copy finishes. Reloading interrupts the copy, not the export on disk.</p>
+    </details>
   </section>
 
   <section class="panel" id="files" role="tabpanel" aria-labelledby="tab-files" hidden>

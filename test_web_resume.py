@@ -3,8 +3,8 @@
 import hashlib
 import io
 import json
-import unittest
 import threading
+import unittest
 from contextlib import redirect_stderr
 from copy import deepcopy
 from pathlib import Path
@@ -39,25 +39,92 @@ class InterruptedExportTests(unittest.TestCase):
 
     def test_preview_recovery_and_normalized_name(self):
         job, raw = self.interrupt()
-        preview = self.jobs.preview(dict(index="logs-*", name="sample.ndjson", fields="message"))
+        preview = self.jobs.preview(
+            dict(index="logs-*", name="sample.ndjson", fields="message")
+        )
         self.assertEqual(preview["name"], "sample")
         self.assertEqual(preview["recovery"]["logs-*"], {"state": "resume", "saved": 1})
         raw.with_suffix(".ndjson.checkpoint").unlink()
-        preview = self.jobs.preview(dict(index="logs-*", name="sample", fields="message"))
+        preview = self.jobs.preview(
+            dict(index="logs-*", name="sample", fields="message")
+        )
         self.assertEqual(preview["recovery"]["logs-*"]["state"], "blocked")
 
+    def test_existing_export_preview_is_metadata_only_but_start_checks_digest(self):
+        job = self.run_job(fields="message")
+        raw = self.jobs.artifact(job["files"][0]["id"])
+        content = raw.read_bytes()
+        raw.write_bytes(content.replace(b"a,b", b"x,y"))
+        with patch("pathlib.Path.open", autospec=True, side_effect=Path.open) as opened:
+            preview = self.jobs.preview(
+                {"index": "logs-*", "name": "sample", "fields": "message"}
+            )
+        self.assertNotIn(raw, [call.args[0] for call in opened.call_args_list])
+        self.assertEqual(preview["recovery"]["logs-*"]["state"], "complete")
+        done = self.settle(self.jobs.start(preview["token"]))
+        self.assertEqual((done["state"], done["files"]), ("failed", []))
+
+    def test_invalid_manifest_is_blocked_without_following_links(self):
+        job = self.run_job()
+        check = Path(job["paths"][0]) / "sample.checksums"
+        manifest = check.with_name("all.checksums")
+        original = check.read_bytes()
+        for path in (check, manifest):
+            path.write_text("[]")
+        options = {"index": "logs-*", "name": "sample"}
+        self.assertEqual(
+            self.jobs.preview(options)["recovery"]["logs-*"]["state"], "blocked"
+        )
+        manifest.write_bytes(original)
+        check.rename(check.with_suffix(".bad"))
+        check.symlink_to(manifest)
+        self.assertEqual(
+            self.jobs.preview(options)["recovery"]["logs-*"]["state"], "blocked"
+        )
+
+    def test_truncated_checkpoint_preserved(self):
+        _, raw = self.interrupt()
+        raw.write_bytes(b'{"truncated":true}')
+        options = {"index": "logs-*", "name": "sample", "fields": "message"}
+        preview = self.jobs.preview(options)
+        self.assertEqual(preview["recovery"]["logs-*"]["state"], "blocked")
+        self.assertEqual(
+            self.settle(self.jobs.start(preview["token"]))["state"], "failed"
+        )
+        self.assertEqual(raw.read_bytes(), b'{"truncated":true}')
+
+    def test_changed_destination_isolated_to_its_index(self):
+        self.es.indices.get.return_value = {f"logs-{i}": {} for i in range(3)}
+        preview = self.jobs.preview({"index": "logs-*", "split": True})
+        middle = Path(preview["output_paths"][1])
+        middle.parent.mkdir(parents=True)
+        middle.symlink_to(self.root, target_is_directory=True)
+        done = self.settle(self.jobs.start(preview["token"]))
+        self.assertEqual(
+            [r["state"] for r in done["rows"]], ["verified", "failed", "verified"]
+        )
+        self.assertFalse(done["can_resume"])
+        self.assertEqual(done["rows"][1]["exported"], 0)
+
     def test_preview_does_not_lock_history_and_rejects_stale_session(self):
-        entered, release, readable = threading.Event(), threading.Event(), threading.Event()
+        entered, release, readable = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
         errors = []
+
         def count(**kwargs):
             entered.set()
             self.assertTrue(release.wait(3))
             return {"count": 1}
+
         def preview():
             try:
                 self.jobs.preview({"index": "logs-*"})
             except Exception as exc:
                 errors.append(exc)
+
         self.es.count.side_effect = count
         worker = threading.Thread(target=preview)
         worker.start()
@@ -76,12 +143,21 @@ class InterruptedExportTests(unittest.TestCase):
         self.assertFalse(self.jobs.previews)
 
     def test_one_metadata_lookup_for_dated_filtered_preview(self):
-        self.jobs.preview(dict(index="logs-*", start="2025-01-01", end="2025-01-02", include=["message=a"]))
+        self.jobs.preview(
+            dict(
+                index="logs-*",
+                start="2025-01-01",
+                end="2025-01-02",
+                include=["message=a"],
+            )
+        )
         self.es.field_caps.assert_called_once()
 
     def test_preview_checkpoint_is_checked_at_write(self):
         _, raw = self.interrupt()
-        preview = self.jobs.preview(dict(index="logs-*", name="sample", fields="message"))
+        preview = self.jobs.preview(
+            dict(index="logs-*", name="sample", fields="message")
+        )
         before = raw.read_bytes()
         cursor = raw.with_suffix(".ndjson.checkpoint")
         cursor.write_bytes(cursor.read_bytes() + b" ")
@@ -95,9 +171,18 @@ class InterruptedExportTests(unittest.TestCase):
         _, raw = self.interrupt()
         before = raw.read_bytes()
         self.jobs = type(self.jobs)(self.jobs.settings)
-        preview = self.jobs.preview(dict(index="logs-*", name="sample", fields="message"))
+        preview = self.jobs.preview(
+            dict(index="logs-*", name="sample", fields="message")
+        )
         self.assertEqual(preview["recovery"]["logs-*"], {"state": "resume", "saved": 1})
-        changed = self.jobs.preview(dict(index="logs-*", name="sample", fields="message", include=["message=changed"]))
+        changed = self.jobs.preview(
+            dict(
+                index="logs-*",
+                name="sample",
+                fields="message",
+                include=["message=changed"],
+            )
+        )
         self.assertEqual(changed["recovery"]["logs-*"]["state"], "fresh")
         second = deepcopy(self.es.search.return_value)
         second["hits"]["hits"][0]["_id"] = "s"
@@ -105,16 +190,26 @@ class InterruptedExportTests(unittest.TestCase):
         ident = self.jobs.start(preview["token"])
         self.assertEqual(self.settle(ident)["state"], "complete")
         self.assertTrue(raw.read_bytes().startswith(before))
-        preview = self.jobs.preview(dict(index="logs-*", name="sample", fields="message"))
-        self.assertEqual(preview["recovery"]["logs-*"], {"state": "complete", "saved": 2})
+        preview = self.jobs.preview(
+            dict(index="logs-*", name="sample", fields="message")
+        )
+        self.assertEqual(
+            preview["recovery"]["logs-*"], {"state": "complete", "saved": 2}
+        )
 
     def test_resume_revalidation_does_not_lock_history(self):
         job, _ = self.interrupt()
-        entered, release, readable = threading.Event(), threading.Event(), threading.Event()
+        entered, release, readable = (
+            threading.Event(),
+            threading.Event(),
+            threading.Event(),
+        )
+
         def count(**kwargs):
             entered.set()
             self.assertTrue(release.wait(3))
             return {"count": 2}
+
         self.es.count.side_effect = count
         self.es.search.side_effect = [deepcopy(self.es.search.return_value)]
         worker = threading.Thread(target=lambda: self.jobs.control(job["id"], "resume"))
@@ -131,15 +226,26 @@ class InterruptedExportTests(unittest.TestCase):
         self.settle(job["id"])
 
     def test_split_multiple_checkpoint_failures_retry_only_failed_rows(self):
-        self.es.indices.get.return_value = {n: {} for n in ("logs-1", "logs-2", "logs-3")}
+        self.es.indices.get.return_value = {
+            n: {} for n in ("logs-1", "logs-2", "logs-3")
+        }
         self.es.count.return_value = {"count": 2}
         first = deepcopy(self.es.search.return_value)
         first["hits"]["total"] = 2
         second = deepcopy(first)
         second["hits"]["hits"][0]["_id"] = "s"
-        self.es.search.side_effect = [first, second, first, TimeoutError(), first, TimeoutError()]
+        self.es.search.side_effect = [
+            first,
+            second,
+            first,
+            TimeoutError(),
+            first,
+            TimeoutError(),
+        ]
         job = self.run_job(split=True, fields="message")
-        self.assertEqual([r["state"] for r in job["rows"]], ["verified", "failed", "failed"])
+        self.assertEqual(
+            [r["state"] for r in job["rows"]], ["verified", "failed", "failed"]
+        )
         good = Path(job["paths"][0]) / "sample.ndjson"
         before = good.read_bytes()
         self.es.open_point_in_time.reset_mock()
@@ -148,17 +254,29 @@ class InterruptedExportTests(unittest.TestCase):
         self.jobs.control(job["id"], "resume")
         done = self.settle(job["id"])
         self.assertEqual(done["state"], "complete")
-        self.assertEqual([c.kwargs["index"] for c in self.es.open_point_in_time.call_args_list], ["logs-2", "logs-3"])
+        self.assertEqual(
+            [c.kwargs["index"] for c in self.es.open_point_in_time.call_args_list],
+            ["logs-2", "logs-3"],
+        )
         self.assertEqual(good.read_bytes(), before)
 
     def test_pause_during_retry_marks_the_retry_row(self):
-        self.es.indices.get.return_value = {n: {} for n in ("logs-1", "logs-2", "logs-3")}
+        self.es.indices.get.return_value = {
+            n: {} for n in ("logs-1", "logs-2", "logs-3")
+        }
         self.es.count.return_value = {"count": 2}
         first = deepcopy(self.es.search.return_value)
         first["hits"]["total"] = 2
         second = deepcopy(first)
         second["hits"]["hits"][0]["_id"] = "s"
-        self.es.search.side_effect = [deepcopy(first), deepcopy(second), deepcopy(first), TimeoutError(), deepcopy(first), deepcopy(second)]
+        self.es.search.side_effect = [
+            deepcopy(first),
+            deepcopy(second),
+            deepcopy(first),
+            TimeoutError(),
+            deepcopy(first),
+            deepcopy(second),
+        ]
         job = self.run_job(split=True)
         checkpoints = self.jobs.resumable[job["id"]][1]
         with patch("threading.Thread.start"):
@@ -166,14 +284,20 @@ class InterruptedExportTests(unittest.TestCase):
         self.jobs.control(job["id"], "pause")
         self.jobs._export(job["id"], checkpoints)
         paused = self.jobs.history()[0]
-        self.assertEqual([r["state"] for r in paused["rows"]], ["verified", "paused", "verified"])
+        self.assertEqual(
+            [r["state"] for r in paused["rows"]], ["verified", "paused", "verified"]
+        )
 
     def test_split_failure_continues(self):
-        self.es.indices.get.return_value = {n: {} for n in ("logs-1", "logs-2", "logs-3")}
+        self.es.indices.get.return_value = {
+            n: {} for n in ("logs-1", "logs-2", "logs-3")
+        }
         first = deepcopy(self.es.search.return_value)
         self.es.search.side_effect = [first, TimeoutError("private detail"), first]
         job = self.run_job(split=True)
-        self.assertEqual([r["state"] for r in job["rows"]], ["verified", "failed", "verified"])
+        self.assertEqual(
+            [r["state"] for r in job["rows"]], ["verified", "failed", "verified"]
+        )
         self.assertEqual(job["state"], "failed")
         self.assertNotIn("private detail", job["rows"][1]["error"])
 

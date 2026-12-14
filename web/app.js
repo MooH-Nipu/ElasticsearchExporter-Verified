@@ -230,7 +230,7 @@ function jobCard(job) {
   card.dataset.jobId = job.id;
   const status = {running:'Exporting', pausing:'Pausing', paused:'Paused', complete:'Verified', mismatch:'Count mismatch', failed:'Stopped — failed'}[job.state] || job.state;
   card.append(el('h3', `${job.label} · ${status}`));
-  if (job.progress) card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
+  if (job.progress && job.state !== 'complete') card.append(Object.assign(el('p', job.progress.replace(/^Progress: \[[#-]+\] /, 'Progress: ')), {className: 'progress'}));
   const interrupted = job.state === 'failed' && job.can_resume === true;
   const resumable = job.state === 'paused' || interrupted;
   if (['running', 'pausing', 'paused'].includes(job.state) || interrupted) {
@@ -254,7 +254,8 @@ function jobCard(job) {
   for (const path of directories) card.append(pathRow(path));
   const files = el('details', ''); files.className = 'fileDetails'; files.append(el('summary', 'Files · paths, checksums and device saving'));
   for (const f of job.files) {
-    const a = el('a', `Download ${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name;
+    const label = f.label && f.label !== f.name ? `${f.label} · ` : '';
+    const a = el('a', `Download ${label}${f.name} (${bytes(f.size)})`); a.href = '/files/' + encodeURIComponent(f.id); a.download = f.name;
     const data = /\.(csv|ndjson|jsonl|json)$/i.test(f.name);
     (data ? card : files).append(a);
     const detail = el('div', `${f.label}: ${f.path || f.name}`); detail.className = 'filePath'; files.append(detail, artifactControl(job, f));

@@ -207,13 +207,19 @@ class Jobs:
             settings = dict(self.settings)
         s, folder, counts = prepare_export(settings, client, data)
         s["web_root"] = root
-        directories = {index: export_directory(folder, session, index, s) for index in counts}
+        directories = {
+            index: export_directory(folder, session, index, s) for index in counts
+        }
         recovered = {index: recovery(path, s) for index, path in directories.items()}
-        s["web_checkpoints"] = {index: stamp for index, (_, stamp) in recovered.items()}
+        s["web_checkpoints"] = {
+            index: stamp for index, (_, stamp) in recovered.items() if stamp is not None
+        }
         paths = list(map(str, directories.values()))
         with self.lock:
             if self.session is not session or self.root != root or self.epoch != epoch:
-                raise InputError("Cluster or output folder changed. Count matches again.")
+                raise InputError(
+                    "Cluster or output folder changed. Count matches again."
+                )
             token = secrets.token_urlsafe(18)
             now = monotonic()
             self.previews = {k: v for k, v in self.previews.items() if v[0] > now}
@@ -334,19 +340,40 @@ class Jobs:
                 raise InputError("Unknown job or action.")
             job = self.jobs[ident]
             if job["state"] != "paused" and not job["can_resume"]:
-                raise InputError("Wait for the current page to finish." if job["state"] == "pausing" else "This job has finished.")
+                raise InputError(
+                    "Wait for the current page to finish."
+                    if job["state"] == "pausing"
+                    else "This job has finished."
+                )
             interrupted = job["state"] == "failed"
-            context, checkpoints = self.resumable.get(ident) or (self.pending[ident], {})
+            context, checkpoints = self.resumable.get(ident) or (
+                self.pending[ident],
+                {},
+            )
             base, _, counts, event, session = context
             if (interrupted and self.pending) or not self.active.acquire(False):
                 raise InputError("Another job is running or paused.")
             epoch = self.epoch
-            retry = {r["index"] for r in job["rows"] if r["state"] == "paused" or r["state"] == "failed" and r["index"] in checkpoints}
+            retry = {
+                r["index"]
+                for r in job["rows"]
+                if r["state"] == "paused"
+                or r["state"] == "failed"
+                and r["index"] in checkpoints
+            }
         changed = False
         try:
-            changed = any(number_of(base["es"], n, base["query_filter"]) != counts[n] for n in retry)
+            changed = any(
+                number_of(base["es"], n, base["query_filter"]) != counts[n]
+                for n in retry
+            )
             with self.lock:
-                changed = changed or self.session is not session or self.root != base["web_root"] or self.epoch != epoch
+                changed = (
+                    changed
+                    or self.session is not session
+                    or self.root != base["web_root"]
+                    or self.epoch != epoch
+                )
                 if changed:
                     raise InputError("Cluster or match count changed.")
         except BaseException as exc:
@@ -361,7 +388,11 @@ class Jobs:
                 else:
                     self.resumable.pop(ident, None)
                     message = "Cannot revalidate cluster or match count changed. Partial files kept; count again."
-                job.update(state="failed", can_resume=bool(checkpoints) and not changed, progress=message)
+                job.update(
+                    state="failed",
+                    can_resume=bool(checkpoints) and not changed,
+                    progress=message,
+                )
                 self.active.release()
             if isinstance(exc, Exception):
                 raise InputError(message) from exc
@@ -380,7 +411,9 @@ class Jobs:
     def _export(self, ident, checkpoint=None):
         base, folder, counts, event, active = self.pending[ident]
 
-        checkpoints = dict(checkpoint if checkpoint is not None else base.get("web_checkpoints", {}))
+        checkpoints = dict(
+            checkpoint if checkpoint is not None else base.get("web_checkpoints", {})
+        )
 
         def keep(stamp):
             with self.lock:
@@ -388,7 +421,9 @@ class Jobs:
                     checkpoints[index] = stamp
                 else:
                     checkpoints.pop(index, None)
-                saved = {n: value for n, value in checkpoints.items() if value is not None}
+                saved = {
+                    n: value for n, value in checkpoints.items() if value is not None
+                }
                 if saved:
                     self.resumable[ident] = (self.pending[ident], saved)
                 else:
@@ -406,17 +441,17 @@ class Jobs:
                 if row is None:
                     continue
 
-                directory = export_directory(folder, active, index, base)
-                publish = self._page_updates(job, row, check_pause)
-                settings = dict(
-                    base,
-                    index_name=index,
-                    fullpath=str(directory),
-                    on_progress=page_monitor(directory, base, matched, publish),
-                    before_conversion=check_space,
-                    page_delay=0 if job["pause_supported"] else base["page_delay"],
-                )
                 try:
+                    directory = export_directory(folder, active, index, base)
+                    publish = self._page_updates(job, row, check_pause)
+                    settings = dict(
+                        base,
+                        index_name=index,
+                        fullpath=str(directory),
+                        on_progress=page_monitor(directory, base, matched, publish),
+                        before_conversion=check_space,
+                        page_delay=0 if job["pause_supported"] else base["page_delay"],
+                    )
                     exported, state, artifacts = export_row(
                         settings, matched, checkpoints.get(index), keep
                     )
@@ -426,7 +461,11 @@ class Jobs:
                     if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                         exc = InputError(RECOVERY)
                     with self.lock:
-                        message = str(exc) if isinstance(exc, InputError) else "Export interrupted. Check cluster access and disk space."
+                        message = (
+                            str(exc)
+                            if isinstance(exc, InputError)
+                            else "Export interrupted. Check cluster access and disk space."
+                        )
                         can_resume = checkpoints.get(index) is not None
                         if not can_resume:
                             message += " No usable checkpoint. Count and start again."
@@ -434,14 +473,19 @@ class Jobs:
                     continue
                 keep(None)
                 with self.lock:
-                    row.update(exported=exported, state=state, can_resume=False, error="")
+                    row.update(
+                        exported=exported, state=state, can_resume=False, error=""
+                    )
                     self._remember_artifacts(ident, index, artifacts)
             with self.lock:
                 job["can_resume"] = ident in self.resumable
-                job["progress"] = next((r["error"] for r in job["rows"] if r.get("error")), job["progress"])
+                job["progress"] = next(
+                    (r["error"] for r in job["rows"] if r.get("error")), job["progress"]
+                )
                 job["state"] = (
-                    "failed" if any(r["state"] == "failed" for r in job["rows"]) else
-                    "mismatch"
+                    "failed"
+                    if any(r["state"] == "failed" for r in job["rows"])
+                    else "mismatch"
                     if any(r["state"] == "mismatch" for r in job["rows"])
                     else "complete"
                 )

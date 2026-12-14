@@ -169,5 +169,11 @@ vm.runInContext(source.slice(source.indexOf('async function loadFields('), sourc
   assert.equal(failed.querySelectorAll('details')[0].querySelectorAll('a').length, 1);
   assert.ok(failed.children.some(c => c.textContent.includes('<unsafe>')));
   assert.ok(failed.children.some(c => c.textContent === 'Resume export'));
+  const split = context.jobCard({id:'split', label:'incidents', state:'complete', progress:'Progress: 100% | ETA --:--',
+    rows:['one','two'].map(index=>({index,exported:1,matched:1,state:'verified'})),
+    files:['one','two'].map(label=>({id:label,name:'incidents.csv',label,size:42,path:`/exports/${label}/incidents.csv`}))});
+  const downloads = split.querySelectorAll('a').map(a=>a.textContent);
+  assert.match(downloads[0], /one.*incidents\.csv/); assert.match(downloads[1], /two.*incidents\.csv/);
+  assert.ok(!split.children.some(c=>c.textContent.includes('ETA')));
   console.log('Web UI regression OK: recovery, lost-start, keyed 40-card updates, focus, batch disclosure, paused discovery, transient poll, compact artifacts and safe row errors.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
