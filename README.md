@@ -177,6 +177,7 @@ Flags override the matching configuration values:
 --start=<datetime>             Start local date/time; requires --end
 --end=<datetime>               End local date/time; requires --start
 --output-name=<name>           Override OUTPUT_NAME
+--query=<expression>           Nested field:value filter with AND/OR/NOT and parentheses
 --filter=<field=value>         Filter documents; repeatable
 --exclude-filter=<field=value> Exclude matching documents; repeatable
 --filter-logic=<and|or>        Combine repeated filters (default: and)
@@ -199,6 +200,8 @@ python .\ElasticExporterCLI.py `
 ```
 
 Dates without an offset use `LOCAL_UTC_OFFSET` (WIB by default); explicit offsets stay explicit. Omit both date flags to use the `PROMPT_TIME_RANGE` setting. For the filename, `--output-name` wins over `OUTPUT_NAME`. With neither set, the CLI asks for a name.
+
+`--query` takes one `field:value` expression with `AND`, `OR`, `NOT` and parentheses — for example `(data.srcip:172.20.51.* or data.dstip:172.20.51.*) and data.devname.keyword:FW-DC and NOT data.action.keyword:deny`. It is AND-ed with any `--filter` clauses and needs field metadata access, because unknown field names are rejected instead of silently matching nothing. It compiles through the same bounded parser the web UI uses (`WebQuery.py`); it is not full Kibana KQL or Lucene.
 
 `--filter` selects documents. Repeat it for multiple field/value pairs and use `--filter-logic=or` when any pair may match. `--exclude-filter` removes documents matching any supplied exclusion clause. Values containing `*` or `?` use an Elasticsearch wildcard query; other values use an exact keyword term when available and otherwise `match_phrase`. When command filters are supplied, the interactive `PROMPT_FIELD_FILTER` prompt is skipped.
 

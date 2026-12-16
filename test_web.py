@@ -75,6 +75,14 @@ class QueryTests(unittest.TestCase):
                 self.assertEqual(compile_query(expression, CAPS), expected)
         self.assertIsNone(compile_query(" \n ", CAPS))
 
+    def test_quoted_field_names_match_the_same_fields(self):
+        self.assertEqual(
+            compile_query('"agent.name":edge-*', CAPS),
+            {"wildcard": {"agent.name.keyword": "edge-*"}},
+        )
+        with self.assertRaises(ValueError):
+            compile_query('"agent.name":edge-* and "no such field":1', CAPS)
+
     def test_unsupported_or_malformed_queries_fail_closed(self):
         for expression in (
             "message:",

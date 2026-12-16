@@ -195,6 +195,7 @@ class QueryConfigTests(unittest.TestCase):
                 "--start=2026-07-01 00:00:00",
                 "--end=2026-07-01 23:59:59",
                 "--output-name=incident",
+                "--query=(a:1 or b:2) and not c:3",
                 "--filter=agent.name=HOST-*",
                 "--filter=event.kind=alert",
                 "--filter-logic=or",
@@ -202,6 +203,7 @@ class QueryConfigTests(unittest.TestCase):
                 "--fields=@timestamp,agent.name",
             ],
         )
+        self.assertEqual("(a:1 or b:2) and not c:3", options["--query"])
         self.assertEqual(
             ["agent.name=HOST-*", "event.kind=alert"],
             options["--filter"],
@@ -241,6 +243,65 @@ class QueryConfigTests(unittest.TestCase):
             [{"term": {"decoder.name.keyword": "windows_eventchannel"}}],
             settings["query_filter"]["bool"]["must_not"],
         )
+
+    def test_cli_query_expression_builds_nested_bool_query(self):
+        es = Mock()
+        es.field_caps.return_value = {"fields": {
+            "data.srcip": {"keyword": {"searchable": True}},
+            "data.dstip": {"keyword": {"searchable": True}},
+            "data.service.keyword": {"keyword": {"searchable": True}},
+            "data.devname.keyword": {"keyword": {"searchable": True}},
+            "data.action.keyword": {"keyword": {"searchable": True}},
+        }}
+        settings = {
+            "es": es,
+            "index_name": "fortigate-*",
+            "query_filter": {"bool": {"filter": [{"match_all": {}}]}},
+            "timestamp": "@timestamp",
+            "local_utc_offset": 7,
+        }
+        options = {
+            "--query": "(data.srcip:172.20.51.* or data.dstip:172.20.51.*) "
+                       "and data.devname.keyword:FW-DC and NOT data.action.keyword:deny",
+            "--filter": [],
+            "--exclude-filter": [],
+            "--filter-logic": "and",
+            "--start": None,
+            "--end": None,
+        }
+        with patch.dict(os.environ, {"PROMPT_TIME_RANGE": "false"}, clear=True):
+            ElasticExporterCLI.apply_cli_query_options(settings, options)
+
+        clause = settings["query_filter"]["bool"]["filter"][-1]
+        self.assertEqual(
+            clause["bool"]["filter"][0],
+            {"bool": {"should": [
+                {"wildcard": {"data.srcip": "172.20.51.*"}},
+                {"wildcard": {"data.dstip": "172.20.51.*"}},
+            ], "minimum_should_match": 1}},
+        )
+        self.assertEqual(
+            clause["bool"]["filter"][1], {"term": {"data.devname.keyword": "FW-DC"}}
+        )
+        self.assertEqual(
+            clause["bool"]["filter"][2],
+            {"bool": {"must_not": [{"term": {"data.action.keyword": "deny"}}]}},
+        )
+
+    def test_cli_query_expression_requires_field_metadata(self):
+        es = Mock()
+        es.field_caps.side_effect = OSError("unreachable")
+        settings = {
+            "es": es,
+            "index_name": "fortigate-*",
+            "query_filter": {"bool": {"filter": []}},
+            "timestamp": "@timestamp",
+            "local_utc_offset": 7,
+        }
+        options = {"--query": "data.srcip:172.20.51.*", "--start": None, "--end": None}
+        with patch.dict(os.environ, {"PROMPT_TIME_RANGE": "false"}, clear=True), \
+             self.assertRaisesRegex(ValueError, "metadata"):
+            ElasticExporterCLI.apply_cli_query_options(settings, options)
 
     def test_cli_filter_skips_interactive_field_prompt(self):
         es = Mock()

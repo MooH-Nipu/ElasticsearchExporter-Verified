@@ -4,6 +4,7 @@ Download an elasticsearch index to ndjson using a PIT search
 Usage:
   ElasticExporterCLI.py [--index=<indexname>] [--multiple-indexes] [--backup-folder=<backup_folder>] [--export-csv]
                         [--start=<datetime>] [--end=<datetime>] [--output-name=<name>]
+                        [--query=<expression>]
                         [--filter=<field=value>]... [--exclude-filter=<field=value>]...
                         [--filter-logic=<logic>] [--fields=<fields>]
 
@@ -17,6 +18,9 @@ Options:
   --start=<datetime>   Start date/time local to the configured UTC offset.
   --end=<datetime>     End date/time local to the configured UTC offset.
   --output-name=<name> Output file name without extension.
+  --query=<expression>
+                       Filter with field:value clauses joined by AND, OR, NOT and
+                       parentheses, e.g. "(a:1 or b:2) and not c:3". AND-ed with --filter.
   --filter=<field=value>
                        Filter documents by an exact value or * / ? wildcard. Repeatable.
   --exclude-filter=<field=value>
@@ -210,6 +214,16 @@ def add_field_filter(query, field, value, fields):
     return add_field_filters(query, [(field, value)], fields=fields)
 
 
+def add_query_expression(query, expression, fields):
+    """AND a field:value boolean expression (NOT/OR/parentheses) into the query."""
+    from WebQuery import compile_query
+
+    clause = compile_query(expression, fields)
+    if clause is not None:
+        query["bool"].setdefault("filter", []).append(clause)
+    return query
+
+
 def parse_export_fields(value):
     if value is None:
         return None
@@ -256,9 +270,10 @@ def apply_cli_query_options(settings, options, *, interactive=True):
             settings["local_utc_offset"],
         )
 
+    expression = options.get("--query")
     raw_filters = options.get("--filter") or []
     raw_exclude_filters = options.get("--exclude-filter") or []
-    if raw_filters or raw_exclude_filters:
+    if expression or raw_filters or raw_exclude_filters:
         filters = parse_filter_specs(raw_filters)
         exclude_filters = parse_filter_specs(raw_exclude_filters)
         try:
@@ -266,6 +281,10 @@ def apply_cli_query_options(settings, options, *, interactive=True):
                 settings["es"], settings["index_name"]
             )
         except Exception as error:
+            if expression:
+                raise ValueError(
+                    "Cannot validate --query fields. Check field metadata access."
+                ) from error
             if interactive:
                 print("Field discovery failed: %s" % error)
             else:
@@ -273,6 +292,8 @@ def apply_cli_query_options(settings, options, *, interactive=True):
                     "Field discovery unavailable; using manual field matching."
                 )
             fields = []
+        if expression:
+            query = add_query_expression(query, expression, fields)
         if filters:
             query = add_field_filters(query, filters, logic=filter_logic, fields=fields)
         if exclude_filters:

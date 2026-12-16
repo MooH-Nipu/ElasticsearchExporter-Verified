@@ -137,6 +137,8 @@ def compile_query(expression, fields):
             position += 1
             return clause
         field = peek()
+        if len(field) > 1 and field[0] == field[-1] == '"':
+            field = re.sub(r'\\(["\\])', r"\1", field[1:-1])
         if not re.fullmatch(r"[\w@.-]{1,255}", field) or field.lower() in (
             "and",
             "or",
